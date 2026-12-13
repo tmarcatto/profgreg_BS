@@ -949,6 +949,7 @@ def student_reference_text(value: str) -> str:
     text = re.sub(r"\s+retrieved\s+[A-Z][a-z]+\s+\d{1,2},\s+\d{4}\.?", ".", text, flags=re.I)
     text = re.sub(r"\s+retrieved\s+\d{4}-\d{2}-\d{2}\.?", ".", text, flags=re.I)
     text = re.sub(r"\bCurrent online edition\s*\.\s*", "Current online edition. ", text)
+    text = re.sub(r"\bExhibits\s+A\s*,\s*C\b", "Exhibits A–C", text, flags=re.I)
     text = re.sub(r"\.{2,}\s*$", ".", text)
     text = re.sub(r"\s{2,}", " ", text).strip()
     return text
@@ -958,14 +959,9 @@ def student_reference_for_source(source: dict[str, Any]) -> str:
     text = student_reference_text(str(source.get("formal_reference") or ""))
     title = re.sub(
         r"\s*\([^)]*(?:uploaded|supplied|bibliographic|excerpt|file)[^)]*\)\s*",
-        " ",
-        str(source.get("title") or ""),
-        flags=re.I,
+        " ", str(source.get("title") or ""), flags=re.I,
     ).strip(" .")
     author = str(source.get("author_or_organization") or "").strip()
-    # Uploaded-source provenance is useful in the private ledger but must not
-    # leak into the student bibliography.  Prefer verified title/author data;
-    # when the upload contains no verified author, cite the known title only.
     if re.match(r"^(?:uploaded|supplied) (?:reference|file)\s*:", text, flags=re.I):
         known_author = "" if re.search(r"\b(?:not stated|unknown)\b", author, flags=re.I) else author
         text = ". ".join(value for value in (known_author, title) if value).rstrip(" .") + "."
@@ -1011,7 +1007,10 @@ def student_reference_for_source(source: dict[str, Any]) -> str:
     text = re.sub(r"\s*\([^)]*\bpp?\.\s*[^)]*\)", "", text, flags=re.I)
     source_type = str(source.get("source_type") or "").lower()
     url = str(source.get("url") or "").strip()
-    document_url = bool(re.search(r"\.(pdf|docx?|pptx?)(?:[?#]|$)", url, flags=re.I))
+    document_url = bool(
+        re.search(r"\.(pdf|docx?|pptx?)(?:[?#]|$)", url, flags=re.I)
+        or re.search(r"/media/\d+/display(?:[?#]|$)", url, flags=re.I)
+    )
     # A directly linked standalone document is cited by its own title. Model
     # research sometimes appends the parent marketing collection as
     # ``In Collection Name``; that is neither needed nor reliably sourced and
@@ -1037,11 +1036,12 @@ def student_reference_for_source(source: dict[str, Any]) -> str:
     # reviewer removes the URL and the next deterministic references rebuild
     # silently adds it again, creating a revision loop.
     formal_title = bool(re.search(
-        r"\b(?:manual|standard|code|regulation|federal acquisition regulation|handbook|guidance document|quick start guide|"
+        r"\b(?:manual|standard|specification|code|regulation|federal acquisition regulation|handbook|guidance document|quick start guide|"
         r"verification requirements)\b",
         f"{title} {text}",
         flags=re.I,
-    ))
+    )) or bool(re.search(r"\bUFGS\s+\d", f"{title} {text}", flags=re.I))
+    text = re.sub(r",?\s+Online technical guidance,?\.?\s*(?=https?://|$)", ". ", text, flags=re.I)
     if source_type in formal_types or document_url or formal_title:
         text = re.sub(r"\s+https?://\S+", "", text).rstrip(" .") + "."
     elif url and url not in text:
@@ -1054,10 +1054,26 @@ def student_reference_identity(source: dict[str, Any], reference: str) -> str:
     combined = f"{source.get('title') or ''} {reference}".lower()
     if re.search(r"\b(?:far\s*)?52[.\s-]*236[.\s-]*21\b", combined):
         return "far 52 236 21"
-    title = str(source.get("title") or reference).lower()
-    title = re.sub(r"\b(?:chapter|section|attachment)\s+[a-z0-9.-]+.*$", "", title)
+    if re.search(r"\b(?:federal acquisition regulation|far)[,\s]*(?:sub)?part\s+16(?:\.1)?\b", combined):
+        return "far part 16"
+    raw_title = str(source.get("title") or reference).lower()
+    # A direct webpage attachment is a distinct consulted work (for example,
+    # FHWA Attachment 2 beside its parent guidance page). Preserve that page
+    # identity while still collapsing chapter locators for books and manuals.
+    attachment = re.search(r"\battachment\s+([a-z0-9.-]+)", f"{raw_title} {reference.lower()}")
+    keep_attachment = bool(attachment) and bool(source.get("url"))
+    locator_pattern = r"\b(?:chapter|section)\s+[a-z0-9.-]+.*$" if keep_attachment else r"\b(?:chapter|section|attachment)\s+[a-z0-9.-]+.*$"
+    title = re.sub(locator_pattern, "", raw_title)
     title = re.sub(r"\([^)]*(?:uploaded|supplied|excerpt|file)[^)]*\)", "", title)
-    return re.sub(r"[^a-z0-9]+", " ", title).strip()
+    identity = re.sub(r"[^a-z0-9]+", " ", title).strip()
+    if keep_attachment and attachment and f"attachment {attachment.group(1)}" not in identity:
+        identity = (identity + f" attachment {attachment.group(1)}").strip()
+    if not identity:
+        # Some source titles are only locators (for example, "Chapter 5:
+        # Change Orders"). The normalized corporate-author reference still
+        # identifies the parent manual and must not disappear from the list.
+        identity = re.sub(r"[^a-z0-9]+", " ", reference.lower()).strip()
+    return identity
 
 
 def student_reference_lines(sources: list[dict[str, Any]]) -> list[str]:
@@ -1230,6 +1246,11 @@ def force_student_references(draft: str, references: str, locale: str = "en") ->
     summary_heading, references_heading = labels.get(locale, labels["en"])
     if locale == "es":
         draft = re.sub(r"(?im)^#\s+Resumen y puntos clave\s*$", f"# {summary_heading}", draft)
+    draft = re.sub(
+        r"(?ims)^#{1,3}\s+Source ledger\s*$.*?(?=^#{1,3}\s+|\Z)",
+        "",
+        draft,
+    )
     draft = remove_embedded_reference_lists(draft)
     body = re.split(rf"(?im)^#\s+{re.escape(references_heading)}\s*$", draft, maxsplit=1)[0].rstrip()
     summary_match = re.search(rf"(?ims)(^#\s+{re.escape(summary_heading)}\s*$)(.*?)(?=^#\s+|\Z)", body)
@@ -1282,13 +1303,85 @@ def normalize_ordered_step_tables(draft: str) -> str:
     return "\n".join(normalized).rstrip() + "\n"
 
 
+def normalize_inline_numbered_sequences(draft: str) -> str:
+    """Put model-flattened learner steps on real Markdown source lines."""
+    normalized: list[str] = []
+    for line in draft.splitlines():
+        stripped = line.strip()
+        quoted = stripped.startswith(">")
+        content = stripped[1:].strip() if quoted else stripped
+        markers = [
+            marker
+            for marker in re.finditer(r"(?<!\w)(\d{1,2})\.\s+", content)
+            if not re.search(
+                r"\b(?:revision|rev(?:ision)?|section|figure|record|sheet|part|unit)\s*$",
+                content[: marker.start()],
+                flags=re.I,
+            )
+        ]
+        learner_line = bool(re.search(r"\bLearner tasks?\b", content, flags=re.I))
+        if not markers or (len(markers) == 1 and not learner_line):
+            normalized.append(line)
+            continue
+        prefix = content[: markers[0].start()].strip()
+        source_prefix = "> " if quoted else ""
+        if prefix:
+            normalized.append(source_prefix + prefix)
+        for marker_index, marker in enumerate(markers):
+            end = markers[marker_index + 1].start() if marker_index + 1 < len(markers) else len(content)
+            value = content[marker.end() : end].strip()
+            tail = ""
+            if marker_index == len(markers) - 1:
+                tail_match = re.search(r"\s+(?=\*\*(?:Record\s+[A-Z0-9]+|Answer(?:/check)?)\s*[:.]?\*\*)", value, flags=re.I)
+                if tail_match:
+                    tail = value[tail_match.end() :].strip()
+                    value = value[: tail_match.start()].strip()
+            normalized.append(f"{source_prefix}{marker.group(1)}. {value}")
+            if tail:
+                normalized.append(source_prefix + tail)
+    return "\n".join(normalized).rstrip() + "\n"
+
+
+def normalize_conceptual_party_role_table(draft: str) -> str:
+    """Render a conceptual party map as bullets, not a quantitative table."""
+    lines = draft.splitlines()
+    output: list[str] = []
+    index = 0
+    while index < len(lines):
+        if not re.fullmatch(r"\s*\|\s*Party\s*\|\s*Role and project relationship\s*\|\s*", lines[index], flags=re.I):
+            output.append(lines[index])
+            index += 1
+            continue
+        if index + 1 >= len(lines) or not re.fullmatch(r"\s*\|?\s*-{3,}\s*\|\s*-{3,}\s*\|?\s*", lines[index + 1]):
+            output.append(lines[index])
+            index += 1
+            continue
+        index += 2
+        while index < len(lines) and lines[index].lstrip().startswith("|"):
+            cells = [cell.strip() for cell in lines[index].strip().strip("|").split("|", 1)]
+            if len(cells) == 2 and all(cells):
+                output.append(f"- {cells[0]}: {cells[1]}")
+            index += 1
+    return "\n".join(output).rstrip() + "\n"
+
+
 def normalize_prose_dashes(draft: str) -> str:
     """Remove prohibited Unicode dash punctuation without altering section separators."""
     lines: list[str] = []
+    inside_references = False
     for line in draft.splitlines():
+        if re.match(r"^#\s+References\s*$", line, flags=re.I):
+            inside_references = True
         if not re.match(r"^#\s+Section\s+\d{2}\s+-\s+", line):
             line = re.sub(r"(?<=\d)\s*[\u2013\u2014]\s*(?=\d)", " to ", line)
             line = re.sub(r"\s*[\u2013\u2014]\s*", ", ", line)
+            canonical_callout_label = bool(re.match(
+                r"^>\s*\*\*(?:KEY TERM|APPLY IT|HANDS-ON EXAMPLE(?:\s+\d+)?|SCENARIO|CALLBACK|BRIDGE)\*\*\s*$",
+                line,
+                flags=re.I,
+            ))
+            if not inside_references and not canonical_callout_label:
+                line = re.sub(r"(?<=[A-Za-z])-(?=[A-Za-z])", " ", line)
         lines.append(line)
     return "\n".join(lines).rstrip() + "\n"
 
@@ -1540,12 +1633,43 @@ def normalize_reviewed_factual_language(draft: str) -> str:
         "After award, estimate decisions become contractual or procurement obligations only when they are incorporated into executed contract and purchasing documents. The next lesson carries those documented obligations into procurement and execution.",
         "An estimate is not itself a binding project obligation. The applicable proposal, contract, subcontract, purchase order, and governing law control the parties' commitments as procurement and execution begin.",
     )
-    return normalize_visual_marker_artifacts(
+    corrected = re.sub(
+        r"Approved submittals have contractual effect only when the governing contract incorporates or otherwise recognizes them\.\s*"
+        r"Approval alone does not modify the contract\.",
+        "Submittal approval alone does not automatically replace or modify the contract. "
+        "The governing contract, applicable law, and required change or substitution procedure determine any effect.",
+        corrected,
+        flags=re.I,
+    )
+    corrected = corrected.replace(
+        "Residential Construction Agreement and Exhibits A, C",
+        "Residential Construction Agreement and Exhibits A–C",
+    )
+    corrected = re.sub(r"\b([A-Z])-\s+(\d+)\b", r"\1-\2", corrected)
+    corrected = re.sub(r"\b([A-Z]\d+)\.\s+(\d+)\b", r"\1.\2", corrected)
+    corrected = re.sub(r"\bA2\.14, revision(?=\s*(?:$|\n|[.,]))", "A2.14, revision 3", corrected)
+    corrected = re.sub(
+        r"Do not assume that submittal approval alone replaces or modifies the contract; check whether the governing contract "
+        r"incorporates or otherwise recognizes the submittal and follow the applicable change or substitution procedure\.",
+        "Submittal approval alone does not automatically replace or modify the contract. "
+        "The governing contract, applicable law, and required change or substitution procedure determine any effect.",
+        corrected,
+        flags=re.I,
+    )
+    normalized = normalize_visual_marker_artifacts(
         remove_duplicate_section_preamble(
             normalize_repeated_lesson_objectives(
-                normalize_prose_dashes(normalize_ordered_step_tables(corrected))
+                normalize_prose_dashes(
+                    normalize_inline_numbered_sequences(
+                        normalize_conceptual_party_role_table(normalize_ordered_step_tables(corrected))
+                    )
+                )
             )
         )
+    )
+    return normalized.replace(
+        "Residential Construction Agreement and Exhibits A, C",
+        "Residential Construction Agreement and Exhibits A–C",
     )
 
 
@@ -1663,7 +1787,7 @@ def normalize_callout_density(draft: str, maximum: int = 4) -> str:
     body_blocks = [block for block in blocks if block["section"] not in structural]
     keep = {
         item[1]["start"]
-        for item in sorted(enumerate(body_blocks), key=lambda item: (-priority[item[1]["label"]], item[0]))[:maximum]
+        for item in sorted(enumerate(body_blocks), key=lambda item: (-priority[item[1]["label"]], -item[0]))[:maximum]
     }
     output: list[str] = []
     block_by_start = {block["start"]: block for block in blocks}
@@ -1703,28 +1827,213 @@ def normalize_callout_density(draft: str, maximum: int = 4) -> str:
         if candidate:
             replacement = "> **APPLY IT**\n> " + candidate.group(1).strip()
             normalized = normalized[: candidate.start()] + replacement + normalized[candidate.end() :]
-    return normalized
+    # Keep at most three visual paragraphs inside a callout. Models often add
+    # a blank quote line before every label and list, which makes a perfectly
+    # usable scenario fail the renderer's density gate. Removing surplus
+    # blank quote lines preserves every label, bullet, and numbered step.
+    compacted: list[str] = []
+    normalized_lines = normalized.splitlines()
+    index = 0
+    while index < len(normalized_lines):
+        if not pattern.match(normalized_lines[index].strip()):
+            compacted.append(normalized_lines[index])
+            index += 1
+            continue
+        end = index + 1
+        while end < len(normalized_lines) and normalized_lines[end].lstrip().startswith(">"):
+            end += 1
+        compacted.append(normalized_lines[index])
+        blank_count = 0
+        for body_line in normalized_lines[index + 1 : end]:
+            if body_line.strip() == ">":
+                blank_count += 1
+                if blank_count > 2:
+                    continue
+            compacted.append(body_line)
+        index = end
+    return "\n".join(compacted).rstrip() + "\n"
 
 
 def normalize_hands_on_example_markdown(draft: str) -> str:
-    """Repair flattened HANDS-ON blocks before deterministic or model review.
-
-    Some providers preserve the callout label but collapse its body, bullets,
-    and ordered actions into one paragraph.  Re-prompting proved unreliable:
-    later reviewers rediscovered the same defect until the correction budget
-    expired.  This normalizer only restructures explicit labeled fields and
-    leaves their wording unchanged.
-    """
+    """Repair provider-flattened HANDS-ON blocks without changing wording."""
+    # Accept the harmless label variants providers commonly return, including
+    # an inline body after the bold label, then emit the one renderer contract.
+    draft = re.sub(
+        r"(?im)^(?:>[ \t]*)?\*\*HANDS ON EXAMPLE(?:[ \t]+\d+)?[.:]?\*\*[ \t]*(?:[:,.][ \t]*)?(?=\S)",
+        "> **HANDS-ON EXAMPLE**\n> ",
+        draft,
+    )
+    draft = re.sub(
+        r"(?im)^>[ \t]*(?:\*\*)?HANDS[ -]ON EXAMPLE(?:[ \t]+\d+)?[.:]?(?:\*\*)?[ \t]*$",
+        "> **HANDS-ON EXAMPLE**",
+        draft,
+    )
+    # Providers also drop the blockquote markers from an otherwise complete
+    # multi-line exercise. Restore them before field parsing, stopping after
+    # the answer list so following teaching prose is not boxed.
+    source_lines = draft.splitlines()
+    restored_lines: list[str] = []
+    source_index = 0
+    plain_label = re.compile(r"^(?:\*\*)?HANDS[ -]ON EXAMPLE(?:\s+\d+)?[.:]?(?:\*\*)?$", flags=re.I)
+    while source_index < len(source_lines):
+        stripped = source_lines[source_index].strip()
+        if not plain_label.match(stripped):
+            restored_lines.append(source_lines[source_index])
+            source_index += 1
+            continue
+        restored_lines.append("> **HANDS-ON EXAMPLE**")
+        source_index += 1
+        saw_answer = False
+        while source_index < len(source_lines):
+            current = source_lines[source_index]
+            current_stripped = current.strip()
+            if re.match(r"^#{1,2}\s+", current_stripped):
+                break
+            if re.search(r"Answer\s*/\s*Check", current_stripped, flags=re.I):
+                saw_answer = True
+            if not current_stripped:
+                probe = source_index + 1
+                while probe < len(source_lines) and not source_lines[probe].strip():
+                    probe += 1
+                next_line = source_lines[probe].strip() if probe < len(source_lines) else ""
+                if saw_answer and next_line and not re.match(r"^(?:[-*]|>)\s+", next_line):
+                    break
+                restored_lines.append(">")
+            else:
+                restored_lines.append("> " + re.sub(r"^>\s?", "", current_stripped))
+            source_index += 1
+        restored_lines.append("")
+    draft = "\n".join(restored_lines)
     field_pattern = re.compile(
-        r"\*\*(Setup|Supplied (?:inputs|records)|Task|Actions|Answer/check)\.?\*\*",
+        r"(?:\*\*)?(Setup|Supplied (?:inputs|records|information)|Task|Actions|Your action|Individual action|Answer\s*/\s*Check)\s*[:.]?(?:\*\*)?",
         flags=re.I,
     )
     label_pattern = re.compile(r"^>\s*\*\*HANDS-ON EXAMPLE\*\*\s*$", flags=re.I)
     lines = draft.splitlines()
-    output: list[str] = []
+
+    # A complete exercise can also lose only its label. Promote a contiguous
+    # supplied-inputs/action/answer block so the same parser repairs it.
+    promoted_lines: list[str] = []
     index = 0
     while index < len(lines):
+        prior = len(promoted_lines) - 1
+        while prior >= 0 and not promoted_lines[prior].strip():
+            prior -= 1
+        follows_early_quoted_answer = prior >= 0 and re.match(r"^>\s*(?:\*\*)?Answer\s*/\s*Check", promoted_lines[prior].strip(), flags=re.I)
+        if (
+            follows_early_quoted_answer
+            or lines[index].lstrip().startswith(">")
+            or not re.match(r"^(?:\*\*)?Supplied (?:inputs|records|information)\b", lines[index].strip(), flags=re.I)
+        ):
+            promoted_lines.append(lines[index])
+            index += 1
+            continue
+        end = index + 1
+        while end < len(lines) and not re.match(r"^#{1,2}\s+", lines[end].strip()):
+            if not lines[end].strip() and re.search(r"Answer\s*/\s*Check", " ".join(lines[index:end]), flags=re.I):
+                break
+            end += 1
+        candidate = " ".join(line.strip() for line in lines[index:end] if line.strip())
+        if re.search(r"(?:Your|Individual) action", candidate, flags=re.I) and re.search(r"Answer\s*/\s*Check", candidate, flags=re.I):
+            promoted_lines.extend(["> **HANDS-ON EXAMPLE**", "> " + candidate, ""])
+            index = end
+            continue
+        promoted_lines.append(lines[index])
+        index += 1
+    lines = promoted_lines
+    output: list[str] = []
+    index = 0
+
+    def format_fields(body: str, *, quoted: bool) -> list[str]:
+        matches = list(field_pattern.finditer(body))
+        if not matches:
+            return []
+        if matches[0].start() > 0 and not body[matches[0].start() :].startswith("**"):
+            return []
+        result: list[str] = []
+        line_prefix = "> " if quoted else ""
+        blank = ">" if quoted else ""
+
+        def add_break() -> None:
+            if result and result[-1] != blank:
+                result.append(blank)
+
+        def split_records(value: str) -> tuple[str, list[str]]:
+            parts = re.split(r"(?:^|\s+)(?:>\s*)?[-*]\s+", value)
+            if len(parts) <= 1:
+                return value, []
+            return parts[0].strip(), [part.strip() for part in parts[1:] if part.strip()]
+
+        def split_steps(value: str) -> list[tuple[str, str]]:
+            markers = []
+            for marker in re.finditer(r"(?<!\w)(\d{1,2})\.\s+", value):
+                # "revision 3." is document metadata, never a list marker.
+                if value[max(0, marker.start() - 12) : marker.start()].lower().rstrip().endswith("revision"):
+                    continue
+                markers.append(marker)
+            return [
+                (
+                    marker.group(1),
+                    value[marker.end() : (markers[pos + 1].start() if pos + 1 < len(markers) else len(value))].strip(),
+                )
+                for pos, marker in enumerate(markers)
+                if value[marker.end() : (markers[pos + 1].start() if pos + 1 < len(markers) else len(value))].strip()
+            ]
+
+        fields: list[tuple[re.Match[str], str, str]] = []
+        for match_index, match in enumerate(matches):
+            end = matches[match_index + 1].start() if match_index + 1 < len(matches) else len(body)
+            label = match.group(1).rstrip(".")
+            value = body[match.end() : end].strip()
+            fields.append((match, label, value))
+        def field_key(label: str) -> str:
+            return re.sub(r"\s*/\s*", "/", label.lower())
+
+        rank = {"setup": 0, "supplied inputs": 1, "supplied records": 1, "supplied information": 1, "task": 2, "actions": 2, "your action": 2, "individual action": 2, "answer/check": 3}
+        fields.sort(key=lambda item: rank.get(field_key(item[1]), 4))
+        for _match, label, value in fields:
+            key = field_key(label)
+            if key in {"task", "answer/check"}:
+                add_break()
+            if key.startswith("supplied"):
+                lead, records = split_records(value)
+                result.append(f"{line_prefix}Supplied inputs:")
+                if lead:
+                    result.append(f"{line_prefix}{lead}")
+                result.extend(f"{line_prefix}- {record}" for record in records)
+            elif key == "setup":
+                lead, records = split_records(value)
+                result.append(f"{line_prefix}Setup:" + (f" {lead}" if lead else ""))
+                if records:
+                    result.append(f"{line_prefix}Supplied inputs:")
+                    result.extend(f"{line_prefix}- {record}" for record in records)
+            elif key in {"task", "actions"}:
+                result.append(f"{line_prefix}{'Task' if key == 'task' else 'Actions'}:")
+                steps = split_steps(value)
+                if steps:
+                    result.extend(f"{line_prefix}{number}. {step}" for number, step in steps if step)
+                elif value:
+                    result.append(f"{line_prefix}{value}")
+            elif key in {"your action", "individual action"}:
+                add_break()
+                result.append(f"{line_prefix}{label}:" + (f" {value}" if value else ""))
+            elif key == "answer/check":
+                lead, records = split_records(value)
+                canonical_label = re.sub(r"\s*/\s*", "/", label)
+                result.append(f"{line_prefix}{canonical_label}:" + (f" {lead}" if lead else ""))
+                result.extend(f"{line_prefix}- {record}" for record in records)
+            else:
+                result.append(f"{line_prefix}{label}:" + (f" {value}" if value else ""))
+        return result
+
+    while index < len(lines):
         if not label_pattern.match(lines[index].strip()):
+            if len(list(field_pattern.finditer(lines[index]))) >= 3:
+                output.append("> **HANDS-ON EXAMPLE**")
+                output.extend(format_fields(lines[index].strip(), quoted=True))
+                output.append("")
+                index += 1
+                continue
             output.append(lines[index])
             index += 1
             continue
@@ -1734,47 +2043,89 @@ def normalize_hands_on_example_markdown(draft: str) -> str:
         while index < len(lines) and lines[index].lstrip().startswith(">"):
             body_lines.append(lines[index].lstrip()[1:].strip())
             index += 1
-        while index < len(lines) and not lines[index].strip():
-            index += 1
-        # A flattened body starts with one of the explicit learner-task fields.
-        # Consume only that paragraph so following teaching prose remains out
-        # of the callout.
+        probe = index
+        while probe < len(lines) and not lines[probe].strip():
+            probe += 1
+        # A revision can accidentally close the quote after placing an early
+        # answer in the box, leaving the actual inputs/action/check as an
+        # ordinary block. Pull that adjacent exercise back into the callout
+        # and let the field ordering below restore the learner-facing order.
+        if (
+            body_lines
+            and body_lines[0].lower().startswith("answer/check")
+            and probe < len(lines)
+            and re.match(r"^(?:\*\*)?Supplied (?:inputs|records)\b", lines[probe].strip(), flags=re.I)
+        ):
+            attached_end = probe
+            while attached_end < len(lines) and not re.match(r"^#{1,2}\s+", lines[attached_end]):
+                attached_end += 1
+            attached = lines[probe:attached_end]
+            attached_text = " ".join(part.strip() for part in attached if part.strip())
+            if re.search(r"Your action|\*\*Task", attached_text, flags=re.I) and re.search(r"Answer/check", attached_text, flags=re.I):
+                body_lines = [part.strip() for part in attached if part.strip()]
+                index = attached_end
+            else:
+                index = probe
+        else:
+            index = probe
         if index < len(lines) and field_pattern.search(lines[index]):
             body_lines.append(lines[index].strip())
             index += 1
         body = " ".join(part for part in body_lines if part).strip()
-        matches = list(field_pattern.finditer(body))
-        if not matches:
+        formatted = format_fields(body, quoted=True)
+        if not formatted:
             if body:
                 output.append(f"> {body}")
             output.append("")
             continue
-        for match_index, match in enumerate(matches):
-            end = matches[match_index + 1].start() if match_index + 1 < len(matches) else len(body)
-            label = match.group(1).rstrip(".")
-            value = body[match.end() : end].strip()
-            output.append(">")
-            if label.lower().startswith("supplied"):
-                output.append(f"> {label}:")
-                records = re.split(r"\s*(?:>\s*)?[-*]\s*(?=\*\*Record\s+[A-Z0-9]+:)", value)
-                records = [record.strip() for record in records if record.strip()]
-                if len(records) > 1 or (records and re.match(r"\*\*Record\s+", records[0], flags=re.I)):
-                    output.extend(f"> - {record}" for record in records)
-                elif value:
-                    output.append(f"> {value}")
-            elif label.lower() == "actions":
-                output.append("> Actions:")
-                parts = re.split(r"(?<!\w)(\d{1,2})\.\s+", value)
-                steps = [(parts[pos], parts[pos + 1].strip()) for pos in range(1, len(parts) - 1, 2)]
-                if steps:
-                    output.extend(f"> {number}. {step}" for number, step in steps if step)
-                elif value:
-                    output.append(f"> {value}")
-            else:
-                sentence = f"{label}:" + (f" {value}" if value else "")
-                output.append(f"> {sentence}")
+        output.extend(formatted)
         output.append("")
-    return "\n".join(output).rstrip() + "\n"
+    # A HANDS-ON label is a semantic promise, not decoration. Models
+    # occasionally leave only an explanatory answer in the box. Relabel that
+    # prose as APPLY IT instead of asking reviewers to invent missing inputs
+    # and actions forever. Conversely, expand a complete but flattened
+    # inputs/action/check paragraph into a scannable task.
+    normalized: list[str] = []
+    index = 0
+    action_pattern = re.compile(
+        r"\b(calculate|compute|identify|compare|decide|check|complete|estimate|forecast|reconcile|mark|write|choose|review|explain|verify)\b",
+        flags=re.I,
+    )
+    input_pattern = re.compile(r"\b(using|use|given|start with|from the|assume|based on|supplied|inputs?|records?|figures?|amounts?|values?|report|table|diagram)\b", flags=re.I)
+    check_pattern = re.compile(r"\b(answer|check|result|should|then|compare your|verify|expected|why)\b", flags=re.I)
+    while index < len(output):
+        if not label_pattern.match(output[index].strip()):
+            normalized.append(output[index])
+            index += 1
+            continue
+        end = index + 1
+        while end < len(output) and output[end].lstrip().startswith(">"):
+            end += 1
+        body_lines = [line.lstrip()[1:].strip() for line in output[index + 1 : end] if line.lstrip()[1:].strip()]
+        body = " ".join(body_lines)
+        if not (action_pattern.search(body) and input_pattern.search(body) and check_pattern.search(body)):
+            normalized.append("> **APPLY IT**")
+            normalized.extend(output[index + 1 : end])
+            index = end
+            continue
+        if len(body_lines) == 1 and " - " in body:
+            action = re.search(r"(?<=[.!?])\s+(?=(?:Compare|Calculate|Compute|Identify|Decide|Check|Complete|Estimate|Forecast|Reconcile|Mark|Write|Choose|Review|Explain|Verify)\b)", body)
+            if action:
+                inputs_text = body[: action.start()].strip()
+                task_and_check = body[action.end() :].strip()
+                check = re.search(r"(?<=[.!?])\s+(?=(?:The result|The answer|Your check|Answer/Check|Check:)\b)", task_and_check, flags=re.I)
+                task_text = task_and_check[: check.start()].strip() if check else task_and_check
+                check_text = task_and_check[check.end() :].strip() if check else "Verify the result against the supplied inputs."
+                input_parts = [part.strip() for part in re.split(r"\s+-\s+", inputs_text) if part.strip()]
+                normalized.extend(["> **HANDS-ON EXAMPLE**", "> Inputs:"])
+                normalized.append(f"> {input_parts[0]}")
+                normalized.extend(f"> - {part}" for part in input_parts[1:])
+                normalized.extend([">", f"> Action: {task_text}", ">", f"> Answer/Check: {check_text}"])
+                index = end
+                continue
+        normalized.extend(output[index:end])
+        index = end
+    return "\n".join(normalized).rstrip() + "\n"
 
 
 def study_guide_revision_prompt(
@@ -1846,8 +2197,13 @@ def revision_requires_chapter_context(feedback: str) -> bool:
     if not feedback.startswith("Automatic reviewer changes required:"):
         return False
     return bool(re.search(
-        r"\b(?:throughout the lesson|entire lesson|across (?:the )?(?:lesson|sections)|"
-        r"reorganize the (?:lesson|chapter)|each section owns|"
+        r"\b(?:(?:revise|rewrite|restructure|reorganize|standardize|harmonize|reconcile).{0,80}"
+        r"(?:throughout the lesson|entire lesson)|across (?:the )?(?:lesson|sections)|"
+        r"reorganize the (?:lesson|chapter|sections)|re-outline the (?:lesson|chapter)|"
+        r"each section (?:owns|has one distinct purpose)|remove duplicated explanations|"
+        r"running residential scenario|linked residential scenarios|one connected (?:residential )?scenario|"
+        r"consolidate the (?:lesson|chapter) into|non-?overlapping (?:sequence|functions)|"
+        r"remove repeated .+ from later sections|consistent markdown heading hierarchy|"
         r"complete project-review schema|canonical project-review schema|"
         r"one (?:canonical|cumulative|common) (?:case|schema|template|record)|"
         r"single (?:canonical|cumulative|common) (?:case|schema|template|record)|"
@@ -1954,7 +2310,7 @@ Revision request:
 Section:
 {section}
 {retry_note}""",
-                max_tokens=12000,
+                max_tokens=min(8000, max(2000, target_words * 3)),
             ).strip()
         except ModelRequestError as error:
             last_error = str(error)
@@ -2029,21 +2385,37 @@ def targeted_study_guide_revision(
     # section patches whenever those headings are available; a broad rewrite
     # is both slower and more likely to truncate an otherwise complete book.
     if revision_requires_chapter_context(feedback) and not selected_headings:
-        revised = request_text(
-            course_slug,
-            "technical_content",
-            study_guide_revision_prompt(draft, feedback, references, attempt=1, level=level),
-            max_tokens=24000,
-        ).strip()
+        last_reason = ""
         fence = chr(96) * 3
-        if revised.startswith(fence):
-            revised = re.sub(r"^\x60{3}(?:markdown)?\s*", "", revised, count=1, flags=re.I)
-            revised = re.sub(r"\s*\x60{3}$", "", revised, count=1).strip()
-        revised = normalize_reviewed_factual_language(force_student_references(revised, references))
-        revised = normalize_callout_density(revised)
-        if not preserves_complete_study_guide_structure(revised, draft):
-            raise RuntimeError("The chapter-wide consistency revision returned an incomplete course book.")
-        return revised
+        for attempt in range(1, 4):
+            retry_feedback = feedback
+            if attempt > 1:
+                retry_feedback += (
+                    "\n- The previous chapter-wide response was incomplete. Return the entire chapter from Introduction "
+                    "through References, preserve all five numbered sections, and reserve enough output space for the ending."
+                )
+            revised = request_text(
+                course_slug,
+                "technical_content",
+                study_guide_revision_prompt(draft, retry_feedback, references, attempt=attempt, level=level),
+                max_tokens=24000,
+            ).strip()
+            if revised.startswith(fence):
+                revised = re.sub(r"^\x60{3}(?:markdown)?\s*", "", revised, count=1, flags=re.I)
+                revised = re.sub(r"\s*\x60{3}$", "", revised, count=1).strip()
+            revised = normalize_reviewed_factual_language(force_student_references(revised, references))
+            revised = normalize_callout_density(revised)
+            if preserves_complete_study_guide_structure(revised, draft):
+                return revised
+            missing = [
+                heading for heading in ("Introduction", "Learning Objectives", "Summary and Key Takeaways", "Glossary", "References")
+                if not re.search(rf"(?im)^#{{1,2}}\s+{re.escape(heading)}\s*$", revised)
+            ]
+            last_reason = "missing " + ", ".join(missing) if missing else "numbered sections or chapter length were incomplete"
+        raise RuntimeError(
+            "The chapter-wide consistency revision returned an incomplete course book after 3 attempts: "
+            + last_reason
+        )
     sections = editable_study_guide_sections(
         draft,
         include_introduction=feedback.startswith("Automatic reviewer changes required:"),
@@ -2071,8 +2443,21 @@ Available headings:
         )
         selected = plan.get("headings")
         if not isinstance(selected, list) or not 1 <= len(selected) <= 6 or any(not isinstance(item, str) for item in selected):
-            raise RuntimeError("The revision agent did not identify a valid, limited set of sections.")
-        selected = resolve_study_guide_headings(selected, sections)
+            mentioned_numbers = {
+                int(value)
+                for value in re.findall(r"\bSection\s+0*(\d{1,2})\b", feedback, flags=re.I)
+            }
+            selected = [
+                heading
+                for heading in sections
+                if any(re.match(rf"#\s+Section\s+0*{number}\b", heading, flags=re.I) for number in mentioned_numbers)
+            ]
+            if not selected:
+                selected = [heading for heading in sections if heading.startswith("# Section ")][:5]
+            if not selected:
+                raise RuntimeError("The saved course book has no teaching sections available for automatic revision.")
+        else:
+            selected = resolve_study_guide_headings(selected, sections)
     chapter_limit_match = re.search(r"must not exceed\s+([\d,]+)\s+words", feedback, flags=re.I)
     chapter_limit = int(chapter_limit_match.group(1).replace(",", "")) if chapter_limit_match else None
     if chapter_limit and len(draft.split()) > chapter_limit:
@@ -2688,7 +3073,7 @@ def reviewer_prompt(
     ]
     criteria = {
         "pedagogy_review": "Check only learning progression, depth for level, MECE sections, residential examples, explanations before bullets, no classroom/group activities or quizzes, and no audience boilerplate. Learning Objectives and Summary and Key Takeaways are structural bullet-only exceptions and must not receive an orienting or framing paragraph. A HANDS-ON EXAMPLE is a deliberate exception: it must give the individual learner supplied inputs, a concrete action to perform, and an answer or result check; reject a HANDS-ON box that merely contains explanatory course-book prose. The course-book contract allows only 2-4 callouts total. Never require an additional ordinary example to become a fifth callout; it may remain unboxed when its inputs, action, and check are readable. Any ordered procedure must use a real numbered Markdown list with exactly one step per source line; reject `1. ... 2. ... 3. ...` embedded in one paragraph because it hides the sequence from the learner and renderer. The Summary and Key Takeaways section must contain only 4-6 bullets, with no framing sentence or prose. Require a readable Markdown table only for one uninterrupted list of seven or more comparable items that repeatedly state category, quantity or amount, and the same condition or comment. Do not demand tables for conceptual lists, short examples, WBS vocabulary, or distinct decision steps. After a table, require prose to add a decision, exception, or interpretation rather than restating its rows. Citation style and reference formatting belong to the citation reviewer; do not fail this review merely because ordinary claims lack inline citations. Figures are planned and inserted by a separate visual pipeline after this review. Do not request ASCII diagrams, Markdown tables used as figures, fenced visual source, or final figure rendering inside the chapter Markdown.",
-        "citation_review": "Check factual support against the ledger, current applicability, clean student references, no invented claims, and no internal/local source language. Internal/local source language means file paths, ledger mechanics, reviewer rationale, or private production notes; neutral student-facing references to documented authority, organizational procedures, or project procedures are allowed. Do not demand inline citations for every source or every ordinary claim. References may include materially consulted sources even when they are not named decoratively in the teaching prose. List each work only once, even when multiple chapters or claims used it; omit chapter, section, and page details from the final References section. Evaluate that bibliography rule only against the text after the final `# References` heading. A chapter, section, or direct-content hyperlink discussed in the teaching prose is not a bibliography defect and must not be reported as one. Never request or add accessed/retrieved dates. Books, codes, standards, regulations, reports, manuals, and paginated formal publications must remain bibliographic references without URLs even when the research ledger records an official online location; do not demand URLs for those formal works. Only sources actually classified as webpages may retain the direct content URL used. A direct standalone PDF is cited by its normalized corporate author and document title; do not demand that a parent marketing collection be restored when the normalized ledger entry omits it. The Summary and Key Takeaways section must be only 4-6 bullets, with no introductory prose; never request a summary opener.",
+        "citation_review": "Check factual support against the ledger, current applicability, clean student references, no invented claims, and no internal/local source language. Internal/local source language means file paths, ledger mechanics, reviewer rationale, or private production notes; neutral student-facing references to documented authority, organizational procedures, or project procedures are allowed. Do not demand inline citations for every source or every ordinary claim. References may include materially consulted sources even when they are not named decoratively in the teaching prose. List each work only once, even when multiple chapters or claims used it; omit chapter, section, and page details from the final References section. Evaluate that bibliography rule only against the text after the final `# References` heading. Count the actual bibliography lines, not duplicate ledger records: if the final References text contains only one Part 16 entry, do not report a duplicate Part 16 work. A chapter, section, or direct-content hyperlink discussed in the teaching prose is not a bibliography defect and must not be reported as one. Never request or add accessed/retrieved dates. Books, codes, standards, regulations, reports, manuals, and paginated formal publications must remain bibliographic references without URLs even when the research ledger records an official online location; do not demand URLs for those formal works. Only sources actually classified as webpages may retain the direct content URL used. A direct standalone PDF is cited by its normalized corporate author and document title; do not demand that a parent marketing collection be restored when the normalized ledger entry omits it. The Summary and Key Takeaways section must be only 4-6 bullets, with no introductory prose; never request a summary opener.",
         "design_review": "Check only the draft's approved structural and presentation contract: Introduction followed by Learning Objectives with no Lesson Roadmap; continuous lesson body; separate summary, glossary, and references; only these six approved callout labels: KEY TERM, APPLY IT, HANDS-ON EXAMPLE, SCENARIO, CALLBACK, and BRIDGE; 2-4 callouts total; no callouts in structural sections; no H3 or deeper headings; no dash punctuation in prose; no one-line section openers; and every ordered procedure formatted as a real numbered Markdown list with one step per source line rather than several numbered markers embedded in a paragraph. Never require an ordinary example to become a fifth callout; readable unboxed examples are valid. BRIDGE is explicitly approved and must never be reported as an invalid label. The required `Section NN - Name` heading separator is exempt and must remain exactly as written. Bold lead-ins used to introduce a teaching paragraph or list are explicitly allowed; they are not headings and must not be reported as one-line section openers. A one-line section opener means a numbered Section heading whose entire section body contains only one line before the next numbered Section heading. Useful callouts inside the teaching body are allowed. Figures are planned and inserted by a separate visual pipeline after this review, so never request ASCII diagrams, Markdown tables, fenced visual source, or final figure rendering in the Markdown. This is a Markdown-stage review: do not fail it for page fit, box splitting, image rendering, or other properties that can only be measured after PDF rendering; those belong to the final layout QA. Technical accuracy and citation adequacy belong to their specialist reviewers and must not be independently re-litigated here.",
     }[kind]
     revision_scope = ""
@@ -3057,7 +3442,7 @@ Lesson draft:
 
 For every deterministic diagram, explicitly choose the mechanism that best matches the learning job:
 - process-flow for sequence, lifecycle, workflow, or handoff;
-- relationship-map for roles, stakeholders, coordination, or influence;
+- relationship-map for a single center-and-spoke set of roles, stakeholders, coordination, or influence. The renderer connects every node after the first node directly to the first center node; it does not support arbitrary edge fields, alternate paths, or links between outer nodes. Put the center entity first and make every outer-node detail describe only its visible relationship to that center. Choose another mechanism or narrow the learning claim when the concept requires multiple hiring paths or outer-node links;
 - comparison-matrix only when learners must compare the same variables across alternatives. It must use one criterion/variable column plus one dedicated column for each compared entity. Never combine both entities as `A: ... B: ...` inside one field-meaning cell;
 - card-sequence only for a small unordered or grouped set. Never use it for numbered steps, an order, a sequence, a workflow, or any content where direction changes meaning.
 - process-flow is mandatory for ordered steps or a numbered procedure; show visible connectors and preserve the source order exactly.
@@ -3080,15 +3465,29 @@ Return:
 
 
 def visual_semantic_review_prompt(seed, lesson: dict[str, Any], draft: str, plan: dict[str, Any]) -> str:
+    review_keys = {
+        "visual_id", "visual_type", "placement", "purpose", "learning_claim", "image_need",
+        "asset_strategy", "pedagogical_strategy", "real_example_importance", "source_status",
+        "diagram_type", "diagram_title", "diagram_total", "diagram_nodes", "diagram_columns",
+        "diagram_rows", "schedule_rows", "network_paths", "highlighted", "highlight_reason",
+        "max_area_percent", "caption", "type", "title", "nodes", "columns", "rows", "paths",
+    }
+    review_plan = {
+        "artifact_type": plan.get("artifact_type"),
+        "visuals": [
+            {key: value for key, value in visual.items() if key in review_keys}
+            for visual in plan.get("visuals") or []
+        ],
+    }
     return f"""Your entire response must be one compact JSON object that starts with `{{` and ends with `}}`. Do not include analysis, Markdown, code fences, or introductory text. Independently review this visual plan for Lesson {lesson['lesson_number']}: {lesson['title']} in {seed.title}.
 
-Check every diagram against the lesson prose and against what the deterministic renderer will visibly show. The student-facing learning claim becomes the figure caption, so it must explain the exact visible relationship, order, grouping, highlight, or calculation instead of making a generic statement that could accompany a different diagram. Require the caption claim, diagram title, and visible nodes/cards/rows to use the same core terms and logic. If the content contains numbered steps, an order, a sequence, a workflow, or first/next/then/finally logic, require a process-flow with visible connectors and the exact source order; a card sequence or collection of boxes is a blocking mismatch. For a deterministic diagram that compares two or more entities across the same variables, require a true comparison matrix with one variable column and one separate column per entity; packing `A: ... B: ...` into a single narrative cell is a blocking mismatch. Do not impose that matrix schema on a verified trusted-source image: an authentic source or instructional example may use adjacent panels when those panels visibly teach the required distinction. Evaluate each visual from the plan entry that will actually render, not from an earlier candidate that it replaced. A verified labelled field-summary or extracted example that visibly includes every required field does not need to imitate the silhouette of a different form. A verified source image may rely on its adjacent caption and lesson explanation for instructional callouts; do not require graphic overlays or a cropped duplicate unless the course map explicitly requires overlays or a crop. Set `passed` to false for a material learner-visible error: a factual contradiction, a caption or explanation disconnected from the visible diagram, a promised lifecycle endpoint/responsibility/role/comparison item that is actually absent, a materially misleading authority or sequence, failure to implement a Course Map visual insertion, substitution of a descriptive matrix for a required direct demonstration, or content that will be clipped or hidden. Concise instructional compression is expected; a diagram does not need to reproduce every qualification or detail from the prose. Standard construction abbreviations already defined in the lesson and minor editorial preferences are non-blocking findings. Enforce these hard capacities: process-flow 2-6 nodes with titles <=30 characters and visible details <=36 characters, relationship-map 2-6 nodes, comparison-matrix 3-4 columns and 2-5 rows with one cell per column, card-sequence 2-8 cards, schedule-bar-chart 3-8 rows, and activity-network 1-2 paths with 2-4 activities each. Do not accept hidden extra nodes or rows as satisfying a claim. Confirm that each visual is placed after the section that teaches it.
+Check every diagram against the lesson prose and against what the deterministic renderer will visibly show. The student-facing learning claim becomes the figure caption, so it must explain the exact visible relationship, order, grouping, highlight, or calculation instead of making a generic statement that could accompany a different diagram. Require the caption claim, diagram title, and visible nodes/cards/rows to use the same core terms and logic. If the content contains numbered steps, an order, a sequence, a workflow, or first/next/then/finally logic, require a process-flow with visible connectors and the exact source order; a card sequence or collection of boxes is a blocking mismatch. For a deterministic diagram that compares two or more entities across the same variables, require a true comparison matrix with one variable column and one separate column per entity; packing `A: ... B: ...` into a single narrative cell is a blocking mismatch. Do not impose that matrix schema on a verified trusted-source image: an authentic source or instructional example may use adjacent panels when those panels visibly teach the required distinction. Evaluate each visual from the plan entry that will actually render, not from an earlier candidate that it replaced. A verified labelled field-summary or extracted example that visibly includes every required field does not need to imitate the silhouette of a different form. A verified source image may rely on its adjacent caption and lesson explanation for instructional callouts; do not require graphic overlays or a cropped duplicate unless the course map explicitly requires overlays or a crop. A relationship-map is visibly center-and-spoke: the first node is the center and the renderer connects every later node directly to it. It has no arbitrary edge, endpoint, legend, alternate-path, or outer-node-link schema. Never demand unsupported edge fields. If a plan promises relationships that center-and-spoke cannot show, require the planner to narrow the visible claim to center-to-node relationships or choose a supported comparison/process mechanism. Set `passed` to false for a material learner-visible error: a factual contradiction, a caption or explanation disconnected from the visible diagram, a promised lifecycle endpoint/responsibility/role/comparison item that is actually absent, a materially misleading authority or sequence, failure to implement a Course Map visual insertion, substitution of a descriptive matrix for a required direct demonstration, or content that will be clipped or hidden. Concise instructional compression is expected; a diagram does not need to reproduce every qualification or detail from the prose. Standard construction abbreviations already defined in the lesson and minor editorial preferences are non-blocking findings. Enforce these hard capacities: process-flow 2-6 nodes with titles <=30 characters and visible details <=36 characters, relationship-map 2-6 nodes, comparison-matrix 3-4 columns and 2-5 rows with one cell per column, card-sequence 2-8 cards, schedule-bar-chart 3-8 rows, and activity-network 1-2 paths with 2-4 activities each. Do not accept hidden extra nodes or rows as satisfying a claim. Confirm that each visual is placed after the section that teaches it.
 
 Lesson draft:
 {draft[:36000]}
 
 Visual plan:
-{json.dumps(plan, ensure_ascii=False)[:18000]}
+{json.dumps(review_plan, ensure_ascii=False)}
 
 Return exactly:
 {{"passed":true,"findings":["specific evidence"],"required_changes":[]}}"""

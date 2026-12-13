@@ -1917,6 +1917,172 @@ Use these terms to distinguish roles.
         self.assertIn("max_content_review_attempts - 1", source)
         self.assertIn("roles=reviewer_roles_to_run", source)
 
+    def test_visual_prompts_describe_relationship_map_renderer_contract(self) -> None:
+        source = Path(production.__file__).read_text(encoding="utf-8")
+        self.assertIn("The renderer connects every node after the first node directly to the first center node", source)
+        self.assertIn("Never demand unsupported edge fields", source)
+
+    def test_plain_section_patch_uses_bounded_output_budget(self) -> None:
+        source = Path(production.__file__).read_text(encoding="utf-8")
+        self.assertIn("max_tokens=min(8000, max(2000, target_words * 3))", source)
+
+    def test_invalid_revision_selection_falls_back_to_sections_named_in_feedback(self) -> None:
+        draft = """# Introduction
+
+Intro.
+
+## Learning Objectives
+
+- Learn.
+
+# Section 01 - One
+
+One body.
+
+# Section 02 - Two
+
+Two body.
+
+# Summary and Key Takeaways
+
+- One.
+- Two.
+- Three.
+- Four.
+
+# Glossary
+
+Term.
+
+# References
+
+- Work.
+"""
+        feedback = "Automatic reviewer changes required:\n- Repair Section 02 and keep its answer check separate."
+        replacement = "# Section 02 - Two\n\nRepaired body.\n"
+        with patch.object(
+            production,
+            "request_json_with_retry",
+            side_effect=[{}, production.ModelRequestError("malformed patch")],
+        ), patch.object(
+            production, "request_plain_study_guide_section_patch", return_value=replacement
+        ) as section_patch:
+            revised = production.targeted_study_guide_revision(
+                "course", draft, feedback, "# References\n\n- Work.", level="Basic"
+            )
+        self.assertIn("# Section 01 - One\n\nOne body.", revised)
+        self.assertIn(replacement.strip(), revised)
+        self.assertEqual("# Section 02 - Two", section_patch.call_args.args[1])
+
+    def test_visual_review_prompt_uses_complete_compact_plan(self) -> None:
+        seed = SimpleNamespace(title="Course")
+        lesson = {"lesson_number": 2, "title": "Lesson"}
+        plan = {
+            "artifact_type": "study-guide",
+            "visuals": [{
+                "visual_id": "L02V01",
+                "visual_type": "deterministic-diagram",
+                "diagram_type": "relationship-map",
+                "diagram_title": "GC Connections",
+                "diagram_nodes": [{"title": "GC", "detail": "Center"}],
+                "selection_reason": "x" * 30000,
+            }],
+        }
+        prompt = production.visual_semantic_review_prompt(seed, lesson, "Draft.", plan)
+        self.assertIn('"diagram_title": "GC Connections"', prompt)
+        self.assertIn('"detail": "Center"', prompt)
+        self.assertNotIn("selection_reason", prompt)
+        self.assertNotIn("x" * 100, prompt)
+
+    def test_numbered_hands_on_label_and_individual_action_are_normalized(self) -> None:
+        draft = """> **HANDS-ON EXAMPLE 1**
+> Supplied inputs: - A2.1 is current. - A2.0 is old. Individual action: Identify the current sheet. Answer/check: A2.1 governs.
+"""
+        normalized = production.normalize_callout_density(draft)
+        self.assertIn("> **HANDS-ON EXAMPLE**", normalized)
+        self.assertNotIn("HANDS-ON EXAMPLE 1", normalized)
+        self.assertIn("> Individual action: Identify the current sheet.", normalized)
+        self.assertIn("> - A2.1 is current.\n> - A2.0 is old.", normalized)
+
+    def test_inline_hands_on_variant_and_spaced_answer_check_are_normalized(self) -> None:
+        draft = """**HANDS ON EXAMPLE.** Setup: Use the field record. Supplied information: * Drawing A4.1 is current. * The vent blocks the centerline. Task: 1. Confirm A4.1, revision 3. 2. Hold the affected work. **Answer / Check** * The current drawing is recorded. * The work remains on hold.
+"""
+        normalized = production.normalize_callout_density(draft)
+        self.assertIn("> **HANDS-ON EXAMPLE**", normalized)
+        self.assertIn("> Supplied inputs:\n> - Drawing A4.1 is current.", normalized)
+        self.assertIn("> Task:\n> 1. Confirm A4.1, revision 3.\n> 2. Hold the affected work.", normalized)
+        self.assertIn("> Answer/Check:\n> - The current drawing is recorded.", normalized)
+        self.assertNotIn("HANDS ON EXAMPLE", normalized)
+
+    def test_hands_on_step_splitter_does_not_treat_revision_as_a_step(self) -> None:
+        draft = """> **HANDS-ON EXAMPLE**
+> Setup: Use current records. Task: 1. Record the request. 2. Compare A2.14, revision 3. 3. Check the register. Answer / Check: A2.14, revision 3, remains current.
+"""
+        normalized = production.normalize_callout_density(draft)
+        self.assertIn("> 2. Compare A2.14, revision 3.", normalized)
+        self.assertIn("> 3. Check the register.", normalized)
+        self.assertNotIn("> 3. 3. Check", normalized)
+        self.assertIn("> Answer/Check: A2.14, revision 3, remains current.", normalized)
+
+    def test_unquoted_multiline_hands_on_block_is_restored(self) -> None:
+        draft = """# Section 02 - Coordinate
+
+**HANDS ON EXAMPLE**
+
+**Supplied inputs:**
+
+- The scope assigns the door.
+- A2.1 shows its location.
+
+**Individual action:** Identify each source.
+
+**Answer/check:**
+
+- The scope assigns responsibility.
+- A2.1 supplies location.
+
+Following teaching prose remains outside the box.
+"""
+        normalized = production.normalize_callout_density(draft)
+        self.assertIn("> **HANDS-ON EXAMPLE**", normalized)
+        self.assertIn("> - The scope assigns the door.", normalized)
+        self.assertIn("> Individual action: Identify each source.", normalized)
+        self.assertIn("> - A2.1 supplies location.", normalized)
+        self.assertIn("\nFollowing teaching prose remains outside the box.", normalized)
+        self.assertNotIn("> Following teaching prose", normalized)
+
+    def test_unlabeled_flat_multiline_exercise_is_promoted(self) -> None:
+        draft = """# Section 03 - Control
+
+Supplied inputs: - Addendum 02 is incorporated. - A5.2 revision 3 is current.
+Individual action: Prepare the control record.
+Answer/check: - Mark Addendum 02 incorporated. - Keep A5.2 revision 3 current.
+
+# Section 04 - Verify
+
+Body.
+"""
+        normalized = production.normalize_callout_density(draft)
+        self.assertIn("> **HANDS-ON EXAMPLE**", normalized)
+        self.assertIn("> - Addendum 02 is incorporated.", normalized)
+        self.assertIn("> Individual action: Prepare the control record.", normalized)
+        self.assertIn("> - Keep A5.2 revision 3 current.", normalized)
+        self.assertIn("# Section 04 - Verify", normalized)
+
+    def test_prose_dash_normalizer_removes_compound_hyphens_only_before_references(self) -> None:
+        draft = """# Section 01 - Work
+
+Use document-control and wall-insulation records for the two-story addition.
+
+# References
+
+- Formal Work-with-Hyphens.
+"""
+        normalized = production.normalize_prose_dashes(draft)
+        self.assertIn("# Section 01 - Work", normalized)
+        self.assertIn("document control and wall insulation records for the two story addition", normalized)
+        self.assertIn("Formal Work-with-Hyphens", normalized)
+
     def test_cross_section_consistency_uses_chapter_context(self) -> None:
         feedback = (
             "Automatic reviewer changes required:\n"
@@ -2173,30 +2339,290 @@ Use these terms to distinguish roles.
 
     def test_student_references_remove_private_provenance_and_duplicate_works(self) -> None:
         sources = [
-            {
-                "title": "Construction Contract and Laws (uploaded reference; bibliographic author not stated)",
-                "author_or_organization": "Not stated in supplied excerpt",
-                "source_type": "book",
-                "formal_reference": "Uploaded reference: 123-Construction-Contract-and-Laws.pdf. Supplied excerpt covers contract documents.",
-            },
-            {
-                "title": "Specifications and Drawings for Construction, FAR 52.236-21",
-                "source_type": "government",
-                "url": "https://origin.example/far/52.236-21",
-                "formal_reference": "Federal Acquisition Regulation, FAR 52.236-21, Specifications and Drawings for Construction. https://origin.example/far/52.236-21",
-            },
-            {
-                "title": "Specifications and Drawings for Construction, FAR 52.236-21",
-                "source_type": "government",
-                "url": "https://example/far/52.236-21",
-                "formal_reference": "Federal Acquisition Regulation, FAR 52.236-21, Specifications and Drawings for Construction. https://example/far/52.236-21",
-            },
+            {"title": "Construction Contract and Laws (uploaded reference; author not stated)", "author_or_organization": "Not stated in supplied excerpt", "source_type": "book", "formal_reference": "Uploaded reference: 123-Construction-Contract-and-Laws.pdf. Supplied excerpt covers contract documents."},
+            {"title": "Specifications and Drawings for Construction, FAR 52.236-21", "source_type": "government", "url": "https://origin.example/far/52.236-21", "formal_reference": "Federal Acquisition Regulation, FAR 52.236-21, Specifications and Drawings for Construction. https://origin.example/far/52.236-21"},
+            {"title": "Specifications and Drawings for Construction, FAR 52.236-21", "source_type": "government", "url": "https://example/far/52.236-21", "formal_reference": "Federal Acquisition Regulation, FAR 52.236-21, Specifications and Drawings for Construction. https://example/far/52.236-21"},
         ]
         lines = production.student_reference_lines(sources)
         self.assertEqual(2, len(lines))
         self.assertEqual("- Construction Contract and Laws.", lines[0])
         self.assertNotIn("http", lines[1])
         self.assertNotIn("uploaded", " ".join(lines).lower())
+
+    def test_formal_ufgs_reference_drops_url_and_web_descriptor_is_cleaned(self) -> None:
+        ufgs = {
+            "title": "UFGS 01 33 00, Submittal Procedures",
+            "source_type": "government",
+            "url": "https://legacy.wbdg.org/dod/ufgs/ufgs-01-33-00",
+            "formal_reference": "U.S. Department of Defense. UFGS 01 33 00, Submittal Procedures. https://legacy.wbdg.org/dod/ufgs/ufgs-01-33-00",
+        }
+        fhwa = {
+            "title": "Development and Review of Specifications—Construction, Attachment 2",
+            "source_type": "webpage",
+            "url": "https://www.fhwa.dot.gov/construction/specrevattach2.cfm",
+            "formal_reference": "Federal Highway Administration. Development and Review of Specifications—Construction, Attachment 2. Online technical guidance,.",
+        }
+        self.assertNotIn("http", production.student_reference_for_source(ufgs))
+        cleaned = production.student_reference_for_source(fhwa)
+        self.assertNotIn("Online technical guidance", cleaned)
+        self.assertIn(fhwa["url"], cleaned)
+
+    def test_direct_fannie_document_drops_url_and_far_part_16_is_deduplicated(self) -> None:
+        fannie = {
+            "title": "Single-Closing Construction-to-Permanent Financing Transaction Process",
+            "source_type": "government",
+            "url": "https://singlefamily.fanniemae.com/media/6311/display",
+            "formal_reference": "Fannie Mae. Single-Closing Construction-to-Permanent Financing Transaction Process.",
+        }
+        far_sources = [
+            {"title": "Federal Acquisition Regulation, Subpart 16.1—Selecting Contract Types", "formal_reference": "Federal Acquisition Regulation, Subpart 16.1, Selecting Contract Types."},
+            {"title": "Federal Acquisition Regulation, Part 16—Types of Contracts", "formal_reference": "Federal Acquisition Regulation, Part 16, Types of Contracts."},
+            {"title": "Part 16—Types of Contracts", "formal_reference": "Federal Acquisition Regulatory Council. Federal Acquisition Regulation, Part 16—Types of Contracts."},
+        ]
+        self.assertNotIn("http", production.student_reference_for_source(fannie))
+        self.assertEqual(1, len(production.student_reference_lines(far_sources)))
+
+    def test_locator_only_manual_and_distinct_web_attachment_survive_identity_cleanup(self) -> None:
+        caltrans = {
+            "title": "Chapter 5: Contract Administration, Section 3: Change Orders",
+            "source_type": "government",
+            "formal_reference": "California Department of Transportation. Construction Manual, Chapter 5: Contract Administration, Section 3: Change Orders.",
+        }
+        fhwa_main = {
+            "title": "Development and Review of Specifications—Construction",
+            "source_type": "government",
+            "url": "https://www.fhwa.dot.gov/construction/specreview.cfm",
+            "formal_reference": "Federal Highway Administration. Development and Review of Specifications—Construction.",
+        }
+        fhwa_attachment = {
+            "title": "Development and Review of Specifications—Construction",
+            "source_type": "government",
+            "url": "https://www.fhwa.dot.gov/construction/specrevattach2.cfm",
+            "formal_reference": "Federal Highway Administration. Development and Review of Specifications—Construction, Attachment 2.",
+        }
+        lines = production.student_reference_lines([caltrans, fhwa_main, fhwa_attachment])
+        self.assertEqual(3, len(lines))
+        self.assertTrue(any("Construction Manual" in line for line in lines))
+        self.assertTrue(any("Attachment 2" in line for line in lines))
+
+    def test_forced_references_remove_model_source_ledger_block(self) -> None:
+        draft = """# Summary and Key Takeaways
+
+- One.
+- Two.
+- Three.
+- Four.
+
+# Source ledger
+
+Internal source metadata.
+
+# Glossary
+
+Term.
+
+# References
+
+- Model output.
+"""
+        normalized = production.force_student_references(draft, "# References\n\n- Validated work.")
+        self.assertNotIn("Source ledger", normalized)
+        self.assertNotIn("Internal source metadata", normalized)
+
+    def test_hands_on_normalizer_preserves_bold_colon_fields_and_splits_task_steps(self) -> None:
+        draft = """> **HANDS-ON EXAMPLE**
+> **Setup:** Revision 2 is current. **Task:** 1. Confirm the revision. 2. Compare the request. 3. Verify authority. 4. Record the result. **Answer/Check:** Revision 2 governs.
+"""
+        normalized = production.normalize_callout_density(
+            production.normalize_reviewed_factual_language(draft)
+        )
+        self.assertIn("> **HANDS-ON EXAMPLE**", normalized)
+        self.assertIn("> Setup: Revision 2 is current.", normalized)
+        self.assertIn("> Task:\n> 1. Confirm the revision.\n> 2. Compare the request.", normalized)
+        self.assertIn("> 3. Verify authority.\n> 4. Record the result.", normalized)
+        self.assertIn("> Answer/Check: Revision 2 governs.", normalized)
+        self.assertNotIn("1. Confirm the revision. 2.", normalized)
+
+    def test_hands_on_normalizer_recovers_adjacent_exercise_after_early_answer(self) -> None:
+        draft = """> **HANDS-ON EXAMPLE**
+> Answer/check: Stale answer that appeared before the task.
+
+Supplied inputs: Use these records: - A5.2 Revision 3 is current. - Addendum 02 is incorporated.
+
+**Your action** Prepare the control record.
+
+**Answer/check** Mark Addendum 02 as incorporated and A5.2 Revision 3 as current.
+
+# Section 04 - Next
+
+Body.
+"""
+        normalized = production.normalize_callout_density(draft)
+        self.assertIn("> Supplied inputs:\n> Use these records:", normalized)
+        self.assertIn("> - A5.2 Revision 3 is current.", normalized)
+        self.assertIn("> Your action: Prepare the control record.", normalized)
+        self.assertIn("> Answer/check: Mark Addendum 02 as incorporated", normalized)
+        self.assertLess(normalized.index("> Supplied inputs:"), normalized.index("> Your action:"))
+        self.assertLess(normalized.index("> Your action:"), normalized.index("> Answer/check:"))
+        self.assertNotIn("Stale answer", normalized)
+
+    def test_factual_normalizer_repairs_course_book_source_title_and_sheet_spacing(self) -> None:
+        normalized = production.normalize_reviewed_factual_language(
+            "Residential Construction Agreement and Exhibits A, C uses W- 3 on A2. 1.\n"
+        )
+        self.assertIn("Residential Construction Agreement and Exhibits A–C", normalized)
+        self.assertIn("W-3 on A2.1", normalized)
+
+    def test_flat_complete_exercise_is_promoted_to_hands_on_callout(self) -> None:
+        draft = """# Section 05 - Decide
+
+Supplied inputs: - Record A is current. - Record B is old. Task: 1. Compare the records. 2. Choose the current record. Answer/Check: Record A governs.
+"""
+        normalized = production.normalize_callout_density(draft)
+        self.assertIn("> **HANDS-ON EXAMPLE**", normalized)
+        self.assertIn("> Supplied inputs:", normalized)
+        self.assertIn("> 1. Compare the records.\n> 2. Choose the current record.", normalized)
+        self.assertIn("> Answer/Check: Record A governs.", normalized)
+
+    def test_inline_step_normalizer_does_not_split_revision_number(self) -> None:
+        draft = (
+            "> Task: 1. Record the request. 2. Compare it with A2.14, revision 3. "
+            "3. Check the register. **Answer/Check:** A2.14, revision 3. governs.\n"
+        )
+        normalized = production.normalize_inline_numbered_sequences(draft)
+        self.assertIn("> 2. Compare it with A2.14, revision 3.", normalized)
+        self.assertIn("> 3. Check the register.", normalized)
+        self.assertIn("A2.14, revision 3. governs.", normalized)
+
+    def test_chapter_wide_feedback_routes_to_complete_revision(self) -> None:
+        feedback = (
+            "Automatic reviewer changes required:\n- Re-outline the lesson so each section has one distinct purpose. "
+            "Remove duplicated explanations and use one running residential scenario."
+        )
+        self.assertTrue(production.revision_requires_chapter_context(feedback))
+        alternate = (
+            "Automatic reviewer changes required:\n- Consolidate the lesson into a non-overlapping sequence and use one "
+            "connected residential scenario. Remove repeated explanations from later sections and use a consistent Markdown heading hierarchy."
+        )
+        self.assertTrue(production.revision_requires_chapter_context(alternate))
+        self.assertTrue(production.revision_requires_chapter_context(
+            "Automatic reviewer changes required:\n- Reorganize the sections into distinct, nonoverlapping functions."
+        ))
+        self.assertFalse(production.revision_requires_chapter_context(
+            "Automatic reviewer changes required:\n- Correct A2. 1 and check the entire lesson for similar spacing errors."
+        ))
+
+    def test_chapter_wide_revision_retries_incomplete_response(self) -> None:
+        draft = """# Introduction
+
+Intro.
+
+## Learning Objectives
+
+- Learn.
+
+# Section 01 - One
+
+Body.
+
+# Section 02 - Two
+
+Body.
+
+# Section 03 - Three
+
+Body.
+
+# Section 04 - Four
+
+Body.
+
+# Section 05 - Five
+
+Body.
+
+# Summary and Key Takeaways
+
+- One.
+- Two.
+- Three.
+- Four.
+
+# Glossary
+
+Term.
+
+# References
+
+- Work.
+"""
+        feedback = "Automatic reviewer changes required:\n- Reorganize the sections into distinct, nonoverlapping functions."
+        with patch.object(production, "request_text", side_effect=["# Introduction\n\nPartial.", draft]) as request:
+            revised = production.targeted_study_guide_revision(
+                "course", draft, feedback, "# References\n\n- Work.", level="Basic"
+            )
+        self.assertIn("# Summary and Key Takeaways", revised)
+        self.assertEqual(2, request.call_count)
+        self.assertIn("previous chapter-wide response was incomplete", request.call_args_list[1].args[2])
+
+    def test_utah_reference_title_normalizes_exhibit_range(self) -> None:
+        self.assertIn(
+            "Exhibits A–C",
+            production.student_reference_text("Utah. Residential Construction Agreement and Exhibits A, C."),
+        )
+
+    def test_hands_on_normalizer_demotes_answer_only_and_expands_flat_task(self) -> None:
+        draft = """> **HANDS-ON EXAMPLE**
+> Answer/Check: The answer is the current sheet.
+
+> **HANDS-ON EXAMPLE**
+> The supplied inputs are: - Record A is current. - Record B is superseded. Compare the records and choose the current one. The result should identify Record A. Your check is complete when the status agrees.
+"""
+        normalized = production.normalize_hands_on_example_markdown(draft)
+        self.assertIn("> **APPLY IT**\n> Answer/Check:", normalized)
+        self.assertIn("> Inputs:", normalized)
+        self.assertIn("> - Record A is current.", normalized)
+        self.assertIn("> Action: Compare the records", normalized)
+        self.assertIn("> Answer/Check: The result should", normalized)
+
+    def test_review_normalizers_split_inline_tasks_and_convert_conceptual_party_table(self) -> None:
+        draft = """| Party | Role and project relationship |
+|---|---|
+| **Owner** | Hires the builder. |
+| **GC** | Coordinates the work. |
+
+> **SCENARIO**
+> **Learner tasks and answer/check:** 1. Classify the role. 2. Identify the hiring party. **Record A:** GC.
+"""
+        normalized = production.normalize_reviewed_factual_language(draft)
+        self.assertNotIn("| Party |", normalized)
+        self.assertIn("- **Owner**: Hires the builder.", normalized)
+        self.assertIn("> 1. Classify the role.", normalized)
+        self.assertIn("> 2. Identify the hiring party.", normalized)
+        self.assertIn("> **Record A:** GC.", normalized)
+
+    def test_callout_density_removes_surplus_blank_quote_lines(self) -> None:
+        draft = """> **SCENARIO**
+>
+> **Setup:** One.
+>
+> **Records:** Two.
+>
+> **Tasks:** Three.
+>
+> **Answer/check:** Four.
+"""
+        normalized = production.normalize_callout_density(draft)
+        self.assertLessEqual(sum(1 for line in normalized.splitlines() if line.strip() == ">"), 2)
+
+    def test_reviewed_factual_language_softens_submittal_effect_claim(self) -> None:
+        draft = (
+            "Approved submittals have contractual effect only when the governing contract incorporates or otherwise recognizes them. "
+            "Approval alone does not modify the contract."
+        )
+        normalized = production.normalize_reviewed_factual_language(draft)
+        self.assertNotIn("contractual effect only", normalized)
+        self.assertIn("does not automatically replace or modify", normalized)
 
     def test_forced_references_keep_summary_bullet_only_and_normalize_osha_title(self) -> None:
         draft = "# Summary and Key Takeaways\n\nReview this first.\n\n- Keep this point.\n\n# Glossary\n\nTerm"
@@ -2255,7 +2681,7 @@ Use these terms to distinguish roles.
                 "> **KEY TERM**\n> Second definition.",
                 "> **KEY TERM**\n> Third definition.",
                 "> **SCENARIO**\n> A field situation.",
-                "> **HANDS-ON EXAMPLE**\n> A worked example.",
+                "> **HANDS-ON EXAMPLE**\n> Using the supplied records, compare the versions and choose the current sheet. Check that your answer matches the register.",
                 "> **BRIDGE**\n> The next connection.",
             ]
         )
