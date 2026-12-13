@@ -694,6 +694,19 @@ def execute_worker_job(job_root: Path, job: dict[str, Any], *, backup_root: Path
         source = (ROOT / source_path).resolve()
         if ROOT.resolve() not in source.parents or not source.is_file() or sha256_file(source) != source_hash:
             raise ValueError("Approved video presentation changed or is no longer available.")
+        if payload.get("engine") == "profissao_em_alta":
+            from greg_pa_video import approved_presentation
+            expected = approved_presentation(ROOT / "runs" / "_profissao_em_alta", course_slug, lesson)
+            if source != expected or locale != "pt":
+                raise ValueError("Vídeo exige a apresentação aprovada do Profissão em Alta em português.")
+            state_path = f"runs/_profissao_em_alta/{course_slug}/video_generator/lesson_{lesson:04d}.json"
+            if dry_run:
+                return update_job(job_root, job, artifacts=[{"kind":"video", "path":state_path, "created":False}], last_error=None)
+            command = ["python3", "tools/greg_pa_video.py", "--course", course_slug, "--lesson", str(lesson)]
+            code, output = run_command(command, ROOT, timeout_seconds=65 * 60, cancel_requested=lambda: worker_lane != "all" and worker_lane_paused(job_root, worker_lane))
+            if code != 0:
+                raise RuntimeError(output or f"Profissão em Alta video failed with exit code {code}")
+            return update_job(job_root, job, artifacts=[{"kind":"video", "path":state_path, "created":True}], last_error=None)
         if dry_run:
             return update_job(
                 job_root,

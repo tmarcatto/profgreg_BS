@@ -1,0 +1,16 @@
+{
+  "engine": "profissao_em_alta",
+  "credentials": "shared_aistudios_environment",
+  "avatar": {
+    "name": "Billy",
+    "modelId": "AG953103185",
+    "variant": "light gray",
+    "clothingId": null,
+    "variantVerified": true
+  },
+  "voice": {
+    "mode": "provider_default",
+    "locale": "pt-BR"
+  },
+  "productionValidated": false
+}

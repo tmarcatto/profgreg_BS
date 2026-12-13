@@ -21,6 +21,13 @@ from greg_server_status import list_jobs, pause_worker_lane, resume_worker_lane,
 from greg_create_run import create_run, slugify
 from greg_localized_deck_guard import LocalizedDeckIntegrityError, localized_deck_context, validate_localized_deck
 from greg_marketing import marketing_status, save_marketing
+from greg_pa_courses import create_intake as create_pa_intake, list_intakes as list_pa_intakes
+from greg_pa_ui import pa_shell
+from greg_pa_artifacts import generate_decks as generate_pa_decks, list_decks as list_pa_decks, approve_deck as approve_pa_deck, generate_handbook as generate_pa_handbook
+from greg_pa_video import video_readiness as pa_video_readiness, approved_presentation as pa_approved_presentation
+from greg_pa_production import course_dir as pa_course_dir, course_lock as pa_course_lock
+from greg_pa_references import add_reference as add_pa_reference, list_references as list_pa_references, MAX_FILE_BYTES as PA_MAX_FILE_BYTES
+from greg_pa_production import generate_map as generate_pa_map, read_map as read_pa_map, approve_map as approve_pa_map, generate_lesson_drafts as generate_pa_drafts, lesson_drafts as list_pa_drafts, set_slide_image as set_pa_slide_image, approve_lesson_text as approve_pa_lesson_text, generate_questions as generate_pa_questions, read_questions as read_pa_questions
 from greg_revision_history import append_interaction, read_state, utc_now
 
 
@@ -1259,6 +1266,7 @@ def ui_shell(default_course: str) -> str:
         <div>BuildStak Course Agent<small>Prof Greg operator console</small></div>
       </div>
       <div class="top-actions">
+        <a href="/?engine=profissao-em-alta">Profissão em Alta</a>
         <button class="ghost" id="refreshTop">Refresh</button>
       </div>
     </div>
@@ -2859,8 +2867,71 @@ class GregUiHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         try:
             if parsed.path == "/":
-                body = ui_shell(getattr(self.server, "default_course", DEFAULT_COURSE)).encode("utf-8")
+                engine = parse_qs(parsed.query).get("engine", [""])[0]
+                body = (pa_shell() if engine == "profissao-em-alta" else ui_shell(getattr(self.server, "default_course", DEFAULT_COURSE))).encode("utf-8")
                 self.send_bytes(HTTPStatus.OK, body, "text/html; charset=utf-8")
+                return
+            if parsed.path == "/api/pa/presentations":
+                slug = parse_qs(parsed.query).get("course", [""])[0]
+                try:
+                    decks = list_pa_decks(SESSION_RUN_ROOT / "_profissao_em_alta", slug)
+                    handbook = (SESSION_RUN_ROOT / "_profissao_em_alta" / slug / "apostila.pdf").is_file()
+                except ValueError as error:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self.send_json(HTTPStatus.OK, {"presentations": decks, "handbook_ready": handbook})
+                return
+            if parsed.path == "/api/pa/videos":
+                try:
+                    slug = parse_qs(parsed.query).get("course", [""])[0]
+                    folder = pa_course_dir(SESSION_RUN_ROOT / "_profissao_em_alta", slug) / "video_generator"
+                    videos = [json.loads(item.read_text(encoding="utf-8")) for item in sorted(folder.glob("lesson_*.json"))]
+                    jobs = [item for item in list_jobs(getattr(self.server, "job_root")) if item.get("course_slug") == slug and (item.get("payload") or {}).get("engine") == "profissao_em_alta" and item.get("state") in {"queued", "running"}]
+                except ValueError as error:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self.send_json(HTTPStatus.OK, {"videos": videos, "jobs": jobs})
+                return
+            if parsed.path == "/api/pa/video-readiness":
+                self.send_json(HTTPStatus.OK, pa_video_readiness(ROOT / "workspace" / "config" / "aistudios-profissao-em-alta.json"))
+                return
+            if parsed.path == "/api/pa/questions":
+                try:
+                    questions = read_pa_questions(SESSION_RUN_ROOT / "_profissao_em_alta", parse_qs(parsed.query).get("course", [""])[0])
+                except ValueError as error:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self.send_json(HTTPStatus.OK, {"questions": questions})
+                return
+            if parsed.path == "/api/pa/lessons":
+                slug = parse_qs(parsed.query).get("course", [""])[0]
+                try:
+                    drafts = list_pa_drafts(SESSION_RUN_ROOT / "_profissao_em_alta", slug)
+                except ValueError as error:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self.send_json(HTTPStatus.OK, {"lessons": drafts})
+                return
+            if parsed.path == "/api/pa/references":
+                slug = parse_qs(parsed.query).get("course", [""])[0]
+                try:
+                    references = list_pa_references(SESSION_RUN_ROOT / "_profissao_em_alta", slug)
+                except ValueError as error:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self.send_json(HTTPStatus.OK, {"references": references})
+                return
+            if parsed.path == "/api/pa/map":
+                slug = parse_qs(parsed.query).get("course", [""])[0]
+                try:
+                    result = read_pa_map(SESSION_RUN_ROOT / "_profissao_em_alta", slug)
+                except ValueError as error:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self.send_json(HTTPStatus.OK, {"map": result})
+                return
+            if parsed.path == "/api/pa/courses":
+                self.send_json(HTTPStatus.OK, {"courses": list_pa_intakes(SESSION_RUN_ROOT / "_profissao_em_alta")})
                 return
             if parsed.path == "/api/courses":
                 self.send_json(HTTPStatus.OK, {"courses": list_course_workspaces()})
@@ -2917,6 +2988,23 @@ class GregUiHandler(BaseHTTPRequestHandler):
             return
         parsed = urlparse(self.path)
         try:
+            if parsed.path == "/api/pa/references":
+                query = parse_qs(parsed.query)
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length <= 0 or length > PA_MAX_FILE_BYTES:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Escolha um arquivo de até 20 MB."})
+                    return
+                data = self.rfile.read(length)
+                if len(data) != length:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": "O envio do arquivo ficou incompleto."})
+                    return
+                try:
+                    reference = add_pa_reference(SESSION_RUN_ROOT / "_profissao_em_alta", query.get("course", [""])[0], query.get("filename", [""])[0], data)
+                except ValueError as error:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self.send_json(HTTPStatus.CREATED, reference)
+                return
             if parsed.path == "/api/worker-control":
                 body = read_request_body(self)
                 lane = str(body.get("lane") or "")
@@ -3041,6 +3129,97 @@ class GregUiHandler(BaseHTTPRequestHandler):
                 body = read_request_body(self)
                 revision_files = []
             job_root = getattr(self.server, "job_root")
+            if parsed.path == "/api/pa/videos/generate":
+                try:
+                    course = str(body.get("course") or "")
+                    number = body.get("number")
+                    root = SESSION_RUN_ROOT / "_profissao_em_alta"
+                    readiness = pa_video_readiness(ROOT / "workspace" / "config" / "aistudios-profissao-em-alta.json")
+                    if not readiness["ready"]:
+                        raise ValueError(" ".join(readiness["reasons"]))
+                    with pa_course_lock(pa_course_dir(root, course)):
+                        source = pa_approved_presentation(root, course, number)
+                        source_hash = file_sha256(source)
+                        active = next((item for item in list_jobs(job_root) if item.get("request_type") == "video_generation" and item.get("course_slug") == course and item.get("lesson") == number and (item.get("payload") or {}).get("engine") == "profissao_em_alta" and item.get("state") in {"queued", "running"}), None)
+                        if active:
+                            job = active
+                        else:
+                            job = enqueue_job(job_root=job_root, request_type="video_generation", course_slug=course, lesson=number, summary="Profissão em Alta video", payload={"engine":"profissao_em_alta", "locale":"pt", "sourcePath":str(source.relative_to(ROOT)), "sourceSha256":source_hash}).job
+                except (ValueError, RuntimeError) as error:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self.send_json(HTTPStatus.OK, {"job": job})
+                return
+            if parsed.path == "/api/pa/handbook/generate":
+                try:
+                    generate_pa_handbook(SESSION_RUN_ROOT / "_profissao_em_alta", str(body.get("course") or ""))
+                except ValueError as error:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self.send_json(HTTPStatus.OK, {"handbook_ready": True})
+                return
+            if parsed.path in {"/api/pa/presentations/generate", "/api/pa/presentations/approve"}:
+                try:
+                    course = str(body.get("course") or "")
+                    if parsed.path.endswith("generate"):
+                        result = {"presentations": generate_pa_decks(SESSION_RUN_ROOT / "_profissao_em_alta", course)}
+                    else:
+                        result = approve_pa_deck(SESSION_RUN_ROOT / "_profissao_em_alta", course, body.get("number"))
+                except ValueError as error:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self.send_json(HTTPStatus.OK, result)
+                return
+            if parsed.path == "/api/pa/lessons/image":
+                try:
+                    lesson = set_pa_slide_image(SESSION_RUN_ROOT / "_profissao_em_alta", str(body.get("course") or ""), body.get("number"), body.get("slide"), str(body.get("image_id") or ""))
+                except ValueError as error:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self.send_json(HTTPStatus.OK, {"lesson": lesson})
+                return
+            if parsed.path == "/api/pa/lessons/approve-text":
+                try:
+                    number = body.get("number")
+                    result = approve_pa_lesson_text(SESSION_RUN_ROOT / "_profissao_em_alta", str(body.get("course") or ""), number)
+                except ValueError as error:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self.send_json(HTTPStatus.OK, {"lesson": result})
+                return
+            if parsed.path == "/api/pa/questions/generate":
+                try:
+                    questions = generate_pa_questions(SESSION_RUN_ROOT / "_profissao_em_alta", str(body.get("course") or ""))
+                except ValueError as error:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self.send_json(HTTPStatus.OK, {"questions": questions})
+                return
+            if parsed.path == "/api/pa/lessons/generate":
+                try:
+                    drafts = generate_pa_drafts(SESSION_RUN_ROOT / "_profissao_em_alta", str(body.get("course") or ""))
+                except ValueError as error:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self.send_json(HTTPStatus.OK, {"lessons": drafts})
+                return
+            if parsed.path in {"/api/pa/map/generate", "/api/pa/map/approve"}:
+                try:
+                    operation = generate_pa_map if parsed.path.endswith("generate") else approve_pa_map
+                    result = operation(SESSION_RUN_ROOT / "_profissao_em_alta", str(body.get("course") or ""))
+                except ValueError as error:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self.send_json(HTTPStatus.OK, {"map": result})
+                return
+            if parsed.path == "/api/pa/courses":
+                try:
+                    result = create_pa_intake(SESSION_RUN_ROOT / "_profissao_em_alta", title=str(body.get("title") or ""), idea=str(body.get("idea") or ""), hours=str(body.get("hours") or ""), level=str(body.get("level") or "basico"))
+                except ValueError as error:
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                self.send_json(HTTPStatus.CREATED, result)
+                return
             if parsed.path == "/api/backup":
                 result = enqueue_job(job_root=job_root, request_type="backup", summary=str(body.get("summary") or "ui backup request"))
                 self.send_json(HTTPStatus.OK, {"message": result.message, "job": result.job})

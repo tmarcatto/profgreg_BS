@@ -23,6 +23,15 @@ from greg_server_status import transition_job
 
 
 class GregUiServerTests(unittest.TestCase):
+    def test_profissao_em_alta_intake_is_separate_from_buildstak_list(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            run_root = Path(temp)
+            with patch.object(ui, "SESSION_RUN_ROOT", run_root):
+                created = ui.create_pa_intake(run_root / "_profissao_em_alta", title="Excel", idea="Fórmulas", hours="2", level="basico")
+                self.assertEqual(created["video_minutes"], "40")
+                self.assertEqual(ui.list_course_workspaces(), [])
+                self.assertEqual(len(ui.list_pa_intakes(run_root / "_profissao_em_alta")), 1)
+
     def test_ui_shell_contains_operator_controls(self) -> None:
         html = ui.ui_shell("demo-course")
         self.assertIn("BuildStak Course Agent", html)
