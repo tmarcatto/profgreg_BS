@@ -232,6 +232,29 @@ class DeckQualityCheckTests(unittest.TestCase):
         rows[1]["bbox"][1] = 228
         self.assertEqual([], deck_qa.subtitle_content_overlap_issues(rows))
 
+    def test_wrapped_subtitle_cannot_be_covered_by_first_row(self) -> None:
+        rows = [
+            {"slide": 7, "name": "slide-subtitle", "bbox": [74, 168, 980, 52], "textLayout": {"lineCount": 2}},
+            {"slide": 7, "name": "row-1-bar", "bbox": [104, 210, 1068, 54]},
+        ]
+        self.assertEqual([(7, "body starts at 210px before subtitle lane ends at 220px")], deck_qa.subtitle_content_overlap_issues(rows))
+        rows[1]["bbox"][1] = 228
+        self.assertEqual([], deck_qa.subtitle_content_overlap_issues(rows))
+
+    def test_single_word_process_title_cannot_split_across_lines(self) -> None:
+        rows = [{
+            "slide": 5,
+            "name": "process-6-title",
+            "text": "Implementação",
+            "textLayout": {"lineCount": 2, "lines": [{"text": "Implementa"}, {"text": "ção"}]},
+        }]
+        self.assertEqual(
+            [(5, "`process-6-title` splits the single-word label `Implementação` across 2 lines")],
+            deck_qa.awkward_single_word_wrap_issues(rows),
+        )
+        rows[0]["textLayout"]["lineCount"] = 1
+        self.assertEqual([], deck_qa.awkward_single_word_wrap_issues(rows))
+
 
 if __name__ == "__main__":
     unittest.main()
