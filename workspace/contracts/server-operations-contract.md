@@ -87,6 +87,8 @@ Logs must not include:
 
 Server logs under `/var/log/profgreg` must be rotated. The default rotation policy is daily rotation, compression, `missingok`, `notifempty`, and a bounded retention window.
 
+Scheduled backup archives must also have a bounded retention window. The backup worker keeps the seven newest successful scheduled archive/manifest pairs. Manual and deployment-specific recovery archives are not deleted automatically; operators must review and retire those deliberately when they are superseded.
+
 ## Readiness Gate
 
 Before exposing a persistent UI/API, the server must pass:
