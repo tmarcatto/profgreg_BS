@@ -90,6 +90,237 @@ def complete_deck_slide(layout: str, index: int) -> dict:
 
 
 class GregLiveProductionTests(unittest.TestCase):
+    def test_normalizes_visual_marker_artifacts(self) -> None:
+        draft = """# Introduction
+
+<!-- VISUAL_REQUIRED: L02R01 | early copy -->
+
+```mermaid
+flowchart LR
+A --> B
+```
+
+[VISUAL_REQUIRED: L02R01]
+
+# Section 01 - Current placement
+
+<!-- VISUAL_REQUIRED: L02R01 | current copy -->
+"""
+
+        result = production.normalize_visual_marker_artifacts(draft)
+
+        self.assertNotIn("```", result)
+        self.assertNotIn("[VISUAL_REQUIRED: L02R01]", result.replace("<!-- VISUAL_REQUIRED: L02R01 | current copy -->", ""))
+        self.assertEqual(1, result.count("<!-- VISUAL_REQUIRED: L02R01"))
+        self.assertIn("current copy", result)
+
+    def test_removes_abbreviated_duplicate_section_preamble(self) -> None:
+        draft = """# Introduction
+
+Keep this introduction.
+
+## Learning Objectives
+
+- Keep this objective.
+
+**Section 01, abbreviated**
+
+Duplicate copy.
+
+**Section 02, abbreviated**
+
+Duplicate copy.
+
+# Section 01 - Canonical lesson
+
+Keep the full lesson.
+
+# Section 02 - Next lesson section
+
+Keep this too.
+"""
+
+        result = production.remove_duplicate_section_preamble(draft)
+
+        self.assertIn("Keep this introduction.", result)
+        self.assertIn("Keep this objective.", result)
+        self.assertNotIn("abbreviated", result)
+        self.assertIn("# Section 01 - Canonical lesson", result)
+        self.assertIn("# Section 02 - Next lesson section", result)
+
+    def test_deck_normalizer_accepts_process_nodes_alias(self) -> None:
+        layouts = ["process_flow", "comparison", "row_list", "planned_actual"] * 2
+        body = [complete_deck_slide(layout, index) for index, layout in enumerate(layouts, start=2)]
+        process = body[0]
+        process["nodes"] = [
+            {"title": "Inspect", "detail": "Read the controlling record first."},
+            {"title": "Decide", "detail": "Route the documented decision."},
+        ]
+        process.pop("items")
+        slides = [
+            {"layout": "cover", "title": "Construction Contract Decisions", "subtitle": "Use project records to make defensible field decisions.", "topics": ["Scope", "Records", "Routing"]},
+            *body,
+            {"layout": "takeaway", "title": "Use the Contract Evidence", "body": "Read the controlling record, verify the current status, and route the documented decision before affected work continues.", "final_line": "Use evidence before assumptions drive field action."},
+        ]
+
+        normalized = production.normalize_deck_slides(
+            {"slides": slides},
+            {"title": "Construction Contracts", "learning_goal": "Make evidence-based contract decisions."},
+        )
+
+        self.assertEqual("Inspect", normalized[1]["items"][0]["title"])
+        self.assertEqual("Read the controlling record first.", normalized[1]["items"][0]["body"])
+
+    def test_deck_normalizer_turns_nested_comparison_items_into_fitting_matrix(self) -> None:
+        layouts = ["process_flow", "comparison", "row_list", "planned_actual"] * 2
+        body = [complete_deck_slide(layout, index) for index, layout in enumerate(layouts, start=2)]
+        comparison = body[1]
+        comparison["left"] = {
+            "heading": "Promise in the contract",
+            "items": [
+                {"title": "Scope promise", "body": "What work is included?"},
+                {"title": "Quality promise", "body": "What standard applies?"},
+            ],
+        }
+        comparison["right"] = {
+            "heading": "Jobsite check",
+            "items": [
+                {"title": "Scope check", "body": "Confirm the task belongs."},
+                {"title": "Quality check", "body": "Confirm the specified method."},
+            ],
+        }
+        slides = [complete_deck_slide("cover", 1), *body, complete_deck_slide("takeaway", 10)]
+        slides[0].update({"layout": "cover", "title": "A complete lesson title", "subtitle": "A complete lesson subtitle here", "topics": ["One", "Two", "Three"]})
+        slides[-1].update({"layout": "takeaway", "title": "Take the decision forward", "body": "Use the controlling record to verify scope, quality, price, and time before committing field work.", "final_line": "Verify first and document the result."})
+
+        normalized = production.normalize_deck_slides({"slides": slides}, {"title": "A complete lesson title", "learning_goal": "Use records to make better field decisions."})
+
+        self.assertNotIn("left", normalized[2])
+        self.assertEqual(["Promise", "Contract question", "Jobsite check"], normalized[2]["comparison_columns"])
+        self.assertEqual("Scope promise", normalized[2]["comparison_rows"][0]["cells"][0])
+        self.assertIn("Quality check: Confirm the specified method.", normalized[2]["comparison_rows"][1]["cells"][2])
+
+    def test_deck_normalizer_accepts_checklist_item_aliases(self) -> None:
+        layouts = ["process_flow", "checklist_rows", "row_list", "planned_actual"] * 2
+        body = [complete_deck_slide(layout, index) for index, layout in enumerate(layouts, start=2)]
+        body[1]["items"] = [
+            {"check": "Confirm governing document", "evidence": "Read the current signed agreement first."},
+            {"action": "Verify revision status", "what_to_check": "Compare the revision marker with the current log."},
+            {"label": "Record the decision", "verification": "Save the decision and its controlling evidence."},
+        ]
+        slides = [complete_deck_slide("cover", 1), *body, complete_deck_slide("takeaway", 10)]
+        slides[0].update({"layout": "cover", "title": "A complete lesson title", "subtitle": "A complete lesson subtitle here", "topics": ["One", "Two", "Three"]})
+        slides[-1].update({"layout": "takeaway", "title": "Take the decision forward", "body": "Use the controlling record to verify scope, quality, price, and time before committing field work.", "final_line": "Verify first and document the result."})
+
+        normalized = production.normalize_deck_slides({"slides": slides}, {"title": "A complete lesson title", "learning_goal": "Use records to make better field decisions."})
+
+        self.assertEqual("Confirm governing document", normalized[2]["items"][0]["title"])
+        self.assertEqual("Compare the revision marker with the current log.", normalized[2]["items"][1]["body"])
+
+    def test_deck_normalizer_recovers_incomplete_checklist_row_from_bottom_line(self) -> None:
+        layouts = ["process_flow", "checklist_rows", "row_list", "planned_actual"] * 2
+        body = [complete_deck_slide(layout, index) for index, layout in enumerate(layouts, start=2)]
+        body[1]["items"].append({"title": "Record", "body": ""})
+        slides = [complete_deck_slide("cover", 1), *body, complete_deck_slide("takeaway", 10)]
+        slides[0].update({"layout": "cover", "title": "A complete lesson title", "subtitle": "A complete lesson subtitle here", "topics": ["One", "Two", "Three"]})
+        slides[-1].update({"layout": "takeaway", "title": "Take the decision forward", "body": "Use the controlling record to verify scope, quality, price, and time before committing field work.", "final_line": "Verify first and document the result."})
+
+        normalized = production.normalize_deck_slides({"slides": slides}, {"title": "A complete lesson title", "learning_goal": "Use records to make better field decisions."})
+
+        self.assertEqual(4, len(normalized[2]["items"]))
+        record = next(item for item in normalized[2]["items"] if item["title"] == "Record")
+        self.assertEqual(normalized[2]["bottom_line"], record["body"])
+
+    def test_deck_normalizer_recovers_empty_checklist_from_mapped_requirement(self) -> None:
+        layouts = ["process_flow", "checklist_rows", "row_list", "planned_actual"] * 2
+        body = [complete_deck_slide(layout, index) for index, layout in enumerate(layouts, start=2)]
+        body[1]["course_map_visual_id"] = ""
+        body[1]["evidence_considered"] = [{"locator": "resolved course map, L01R02", "relevance": "Matches the required field workflow."}]
+        body[1]["items"] = [{"title": "Record", "body": ""} for _ in range(4)]
+        slides = [complete_deck_slide("cover", 1), *body, complete_deck_slide("takeaway", 10)]
+        slides[0].update({"layout": "cover", "title": "A complete lesson title", "subtitle": "A complete lesson subtitle here", "topics": ["One", "Two", "Three"]})
+        slides[-1].update({"layout": "takeaway", "title": "Take the decision forward", "body": "Use the controlling record to verify scope, quality, price, and time before committing field work.", "final_line": "Verify first and document the result."})
+        lesson = {
+            "title": "A complete lesson title",
+            "learning_goal": "Use records to make better field decisions.",
+            "visual_insertions": [{
+                "requirement_id": "L01R02",
+                "must_show": [
+                    "observe conflict or unclear instruction",
+                    "pause unsafe or potentially extra work when appropriate",
+                    "notify supervisor",
+                    "record question and location",
+                ],
+            }],
+        }
+
+        normalized = production.normalize_deck_slides({"slides": slides}, lesson)
+
+        self.assertEqual(["Observe", "Pause", "Notify", "Record"], [item["title"] for item in normalized[2]["items"]])
+        self.assertIn("conflict or unclear instruction", normalized[2]["items"][0]["body"])
+
+    def test_deck_normalizer_accepts_planned_actual_lane_heading_alias(self) -> None:
+        layouts = ["process_flow", "comparison", "row_list", "planned_actual"] * 2
+        body = [complete_deck_slide(layout, index) for index, layout in enumerate(layouts, start=2)]
+        planned_actual = body[3]
+        planned_actual["left"] = {"heading": "Approved plan", "body": "The approved scope defines the expected field condition."}
+        planned_actual["right"] = {"heading": "Observed work", "body": "The observed condition differs from the approved scope."}
+        slides = [complete_deck_slide("cover", 1), *body, complete_deck_slide("takeaway", 10)]
+        slides[0].update({"layout": "cover", "title": "A complete lesson title", "subtitle": "A complete lesson subtitle here", "topics": ["One", "Two", "Three"]})
+        slides[-1].update({"layout": "takeaway", "title": "Take the decision forward", "body": "Use the controlling record to verify scope, quality, price, and time before committing field work.", "final_line": "Verify first and document the result."})
+
+        normalized = production.normalize_deck_slides({"slides": slides}, {"title": "A complete lesson title", "learning_goal": "Use records to make better field decisions."})
+
+        self.assertEqual("Approved plan", normalized[4]["left"]["title"])
+        self.assertEqual("Observed work", normalized[4]["right"]["title"])
+
+    def test_deck_normalizer_recovers_empty_planned_lane_from_bottom_line(self) -> None:
+        layouts = ["process_flow", "comparison", "row_list", "planned_actual"] * 2
+        body = [complete_deck_slide(layout, index) for index, layout in enumerate(layouts, start=2)]
+        body[3]["left"] = {"heading": "Approved plan", "body": ""}
+        slides = [complete_deck_slide("cover", 1), *body, complete_deck_slide("takeaway", 10)]
+        slides[0].update({"layout": "cover", "title": "A complete lesson title", "subtitle": "A complete lesson subtitle here", "topics": ["One", "Two", "Three"]})
+        slides[-1].update({"layout": "takeaway", "title": "Take the decision forward", "body": "Use the controlling record to verify scope, quality, price, and time before committing field work.", "final_line": "Verify first and document the result."})
+
+        normalized = production.normalize_deck_slides({"slides": slides}, {"title": "A complete lesson title", "learning_goal": "Use records to make better field decisions."})
+
+        self.assertEqual(normalized[4]["bottom_line"], normalized[4]["left"]["body"])
+
+    def test_deck_normalizer_recovers_named_process_when_items_are_empty(self) -> None:
+        layouts = ["process_flow", "comparison", "row_list", "planned_actual"] * 2
+        body = [complete_deck_slide(layout, index) for index, layout in enumerate(layouts, start=2)]
+        body[0]["title"] = "Stop, ask, document: the field process"
+        body[0]["items"] = []
+        slides = [
+            {"layout": "cover", "title": "Construction Contract Decisions", "subtitle": "Use project records to make defensible field decisions.", "topics": ["Scope", "Records", "Routing"]},
+            *body,
+            {"layout": "takeaway", "title": "Use the Contract Evidence", "body": "Read the controlling record, verify the current status, and route the documented decision before affected work continues.", "final_line": "Use evidence before assumptions drive field action."},
+        ]
+
+        normalized = production.normalize_deck_slides(
+            {"slides": slides},
+            {"title": "Construction Contracts", "learning_goal": "Make evidence-based contract decisions."},
+        )
+
+        self.assertEqual(["Stop affected work", "Ask the responsible person", "Document the direction"], [item["title"] for item in normalized[1]["items"]])
+
+    def test_deck_normalizer_repairs_short_cover_copy_from_lesson(self) -> None:
+        layouts = ["process_flow", "comparison", "row_list", "planned_actual"] * 2
+        body = [complete_deck_slide(layout, index) for index, layout in enumerate(layouts, start=2)]
+        slides = [
+            {"layout": "cover", "title": "Rules", "subtitle": "Contracts", "topics": ["Scope", "Records", "Routing"]},
+            *body,
+            {"layout": "takeaway", "title": "Use the Contract Evidence", "body": "Read the controlling record, verify the current status, and route the documented decision before affected work continues.", "final_line": "Use evidence before assumptions drive field action."},
+        ]
+
+        normalized = production.normalize_deck_slides(
+            {"slides": slides},
+            {"title": "Construction Contract Essentials", "learning_goal": "Make evidence-based contract decisions in the field."},
+        )
+
+        self.assertEqual("Construction Contract Essentials", normalized[0]["title"])
+        self.assertEqual("Make evidence-based contract decisions in the field.", normalized[0]["subtitle"])
+
     def test_json_request_retries_incomplete_output_with_compaction_instruction(self) -> None:
         responses = [
             production.ModelRequestError(
@@ -145,6 +376,28 @@ class GregLiveProductionTests(unittest.TestCase):
                 for _ in range(8)
             ],
             {"layout": "takeaway", "title": "Every completed job should improve the next one", "body": "Review financial results, preserve client trust, and turn field evidence into a repeatable leadership habit for the business.", "final_line": "Convert one lesson into one owned operating change."},
+        ]
+        production.validate_deck_visible_content(slides)
+
+    def test_visible_deck_content_accepts_comparison_matrix_with_empty_legacy_panels(self) -> None:
+        slides = [
+            {"layout": "cover", "title": "Use Contract Evidence Correctly", "subtitle": "Compare records before making field decisions", "topics": ["Scope", "Records", "Routing"]},
+            *[
+                {
+                    "layout": "comparison",
+                    "title": "Compare the controlling contract records",
+                    "comparison_columns": ["Question", "Current record", "Field action"],
+                    "comparison_rows": [
+                        {"cells": ["What controls?", "Latest dated document", "Verify before work"]},
+                        {"cells": ["Who answers?", "Named project authority", "Route the question"]},
+                    ],
+                    "left": {},
+                    "right": {},
+                    "bottom_line": "Use the current record and documented authority.",
+                }
+                for _ in range(8)
+            ],
+            {"layout": "takeaway", "title": "Use the Current Contract Evidence", "body": "Compare the dated records, identify the controlling requirement, and route questions through the documented project authority before affected work continues.", "final_line": "Verify the record before acting in the field."},
         ]
         production.validate_deck_visible_content(slides)
 
@@ -1062,6 +1315,46 @@ class GregLiveProductionTests(unittest.TestCase):
                 context,
             )
 
+    def test_final_render_qa_must_verify_every_revision_request(self) -> None:
+        requests = [{"id": "1", "note": "The table covers the subtitle."}]
+        resolutions = [{
+            "request_id": "1",
+            "slide_number": 8,
+            "problem": "The table overlapped the wrapped subtitle.",
+            "change": "Moved the complete table below the subtitle lane.",
+        }]
+        qa = {
+            "passed": True,
+            "findings": [
+                {"status": "pass", "check": "subtitle_content_clearance", "note": "Clear."},
+                {"status": "pass", "check": "text_box_density", "note": "Fits."},
+            ],
+        }
+        verified = production.validate_rendered_deck_revision_resolutions(requests, resolutions, qa)
+        self.assertEqual(["subtitle_content_clearance"], verified[0]["qa_evidence"])
+
+        missing_specific_gate = {
+            "passed": True,
+            "findings": [{"status": "pass", "check": "text_box_density", "note": "Fits."}],
+        }
+        with self.assertRaisesRegex(RuntimeError, "subtitle_content_clearance"):
+            production.validate_rendered_deck_revision_resolutions(requests, resolutions, missing_specific_gate)
+
+        with self.assertRaisesRegex(RuntimeError, "final rendered-layout QA failed"):
+            production.validate_rendered_deck_revision_resolutions(
+                requests,
+                resolutions,
+                {"passed": False, "findings": [{"status": "fail", "check": "subtitle_content_clearance", "note": "Overlap."}]},
+            )
+
+    def test_final_render_qa_rejects_missing_request_evidence(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "missing evidence"):
+            production.validate_rendered_deck_revision_resolutions(
+                [{"id": "1", "note": "Fix slide 8."}, {"id": "2", "note": "Fix slide 9."}],
+                [{"request_id": "1", "slide_number": 8, "problem": "Problem found.", "change": "Visible correction applied."}],
+                {"passed": True, "findings": [{"status": "pass", "check": "text_box_density", "note": "Fits."}]},
+            )
+
     def test_lesson_source_refresh_requires_full_technical_authority(self) -> None:
         weak = {
             "source_gaps": [],
@@ -1266,6 +1559,267 @@ Use these terms to distinguish roles.
         self.assertIn("hidden extra nodes or rows", prompt)
         self.assertIn("material learner-visible error", prompt)
         self.assertIn("minor editorial preferences are non-blocking", prompt)
+        self.assertIn("adjacent caption and lesson explanation", prompt)
+        self.assertIn("plan entry that will actually render", prompt)
+
+    def test_requirement_process_flow_preserves_every_conflict_action(self) -> None:
+        visual = {
+            "diagram_type": "process-flow",
+            "must_show": [
+                "Locate the requirement and record the exact locator",
+                "Verify sheet, issue date, and revision",
+                "Check the related specification and other contract sources",
+                "Read the project order-of-precedence clause; no universal hierarchy",
+                "Describe the conflict and avoid an unsupported field adjustment",
+                "Use an RFI, record the question and response, and wait for documented direction",
+            ],
+            "diagram_nodes": [{"title": "Review", "detail": "Check documents"}],
+        }
+        normalized = production.normalize_requirement_process_flow(visual)
+        self.assertEqual(6, len(normalized["diagram_nodes"]))
+        self.assertEqual("Locate Requirement", normalized["diagram_nodes"][0]["title"])
+        self.assertEqual("RFI, Record, Wait", normalized["diagram_nodes"][-1]["title"])
+        self.assertIn("No universal hierarchy", normalized["diagram_nodes"][3]["detail"])
+
+    def test_requirement_process_flow_preserves_ten_steps_across_panels(self) -> None:
+        visual = {
+            "diagram_type": "process-flow",
+            "must_show": [
+                "Locate the requirement and record the exact locator",
+                "Verify sheet, issue date, and revision",
+                "Check the related specification and other contract sources",
+                "Read the project order-of-precedence clause; no universal hierarchy",
+                "Describe the conflict and avoid an unsupported field adjustment",
+                "Use an RFI, record the question and response, and wait for documented direction",
+            ],
+            "diagram_nodes": [{"title": "Wrong fallback", "detail": "Must disappear"}],
+            "diagram_panels": [
+                {"diagram_nodes": [{"title": "Old 1", "detail": "Old"}]},
+                {"diagram_nodes": [{"title": "Old 2", "detail": "Old"}]},
+                {"diagram_nodes": [{"title": "10. No Universal Hierarchy", "detail": "Wrong ending"}]},
+            ],
+        }
+        normalized = production.normalize_requirement_process_flow(visual)
+        self.assertEqual("panel-set", normalized["diagram_type"])
+        self.assertEqual([], normalized["diagram_nodes"])
+        nodes = [node for panel in normalized["diagram_panels"] for node in panel["diagram_nodes"]]
+        self.assertEqual(10, len(nodes))
+        self.assertEqual("1. Locate Requirement", nodes[0]["title"])
+        self.assertEqual("10. Update Working Set", nodes[-1]["title"])
+        self.assertEqual("Affected work and unknowns", nodes[4]["detail"])
+        self.assertEqual("4. Read Precedence Clause", nodes[3]["title"])
+        self.assertIn("no universal rule", nodes[3]["detail"])
+        self.assertEqual("Use RFI or written determination", nodes[6]["detail"])
+        self.assertEqual("Log question and response", nodes[7]["detail"])
+        for panel in normalized["diagram_panels"]:
+            self.assertNotEqual(panel["learning_claim"], panel["teaching_explanation"])
+        self.assertIn("project-specific order-of-precedence clause", normalized["diagram_panels"][0]["learning_claim"])
+        self.assertIn("without assuming a universal hierarchy", normalized["learning_claim"])
+
+    def test_requirement_process_flow_does_not_replace_trusted_comparison(self) -> None:
+        visual = {
+            "requirement_id": "L03R03",
+            "visual_type": "trusted-source-image",
+            "diagram_type": "process-flow",
+            "must_show": [
+                "Locate the requirement and record the exact locator",
+                "Verify sheet, issue date, and revision",
+                "Check the related specification and other contract sources",
+                "Read the project order-of-precedence clause; no universal hierarchy",
+                "Describe the conflict and avoid an unsupported field adjustment",
+                "Use an RFI, record the question and response, and wait for documented direction",
+            ],
+            "diagram_nodes": [],
+            "learning_claim": "Compare three visible document status panels.",
+        }
+        normalized = production.normalize_requirement_process_flow(visual)
+        self.assertEqual("trusted-source-image", normalized["visual_type"])
+        self.assertEqual("Compare three visible document status panels.", normalized["learning_claim"])
+        self.assertEqual([], normalized["diagram_nodes"])
+
+    def test_lesson_three_source_claim_matches_instructional_extract(self) -> None:
+        visual = {
+            "requirement_id": "L03R01",
+            "learning_claim": "Inspect an actual contract page, not a field table.",
+            "teaching_explanation": "This is an actual contract page, not a field table.",
+        }
+        normalized = production.normalize_lesson_three_source_claim(visual)
+        self.assertNotIn("actual contract page", normalized["learning_claim"].lower())
+        self.assertIn("field-summary/agreement extract", normalized["learning_claim"])
+        self.assertIn("Inspect each labelled field and its locator", normalized["teaching_explanation"])
+
+    def test_lesson_three_project_identity_is_canonicalized(self) -> None:
+        draft = "The case is Cedar Lantern Residence Kitchen Remodel."
+        normalized = production.normalize_reviewed_factual_language(draft)
+        self.assertNotIn("Residence Kitchen Remodel", normalized)
+        self.assertIn("Cedar Lantern Pavilion Renovation", normalized)
+
+    def test_visual_reviewer_accepts_verified_field_summary_contract(self) -> None:
+        response = production.normalize_visual_semantic_response({
+            "passed": False,
+            "findings": [
+                "L03R01 presents a field-summary table rather than an agreement-page layout.",
+                "L03R03 otherwise fully satisfies its requirement.",
+            ],
+            "required_changes": [
+                "Replace L03R01 field-summary with an agreement-page layout."
+            ],
+        })
+        self.assertTrue(response["passed"])
+        self.assertEqual([], response["required_changes"])
+        self.assertNotIn("L03R01", " ".join(response["findings"]))
+
+    def test_visual_reviewer_discards_findings_for_ids_absent_from_plan(self) -> None:
+        response = production.normalize_visual_semantic_response({
+            "passed": False,
+            "findings": ["L02V04 omits a required visible authorization step."],
+            "required_changes": ["Revise L02V04 to add written approval."],
+        }, {"L02R01", "L02R02", "L02R03"})
+        self.assertTrue(response["passed"])
+        self.assertNotIn("L02V04", " ".join(response["findings"]))
+        self.assertEqual([], response["required_changes"])
+
+    def test_visual_reviewer_keeps_findings_for_current_plan_ids(self) -> None:
+        response = production.normalize_visual_semantic_response({
+            "passed": False,
+            "findings": ["L02R02 omits its contract-control note."],
+            "required_changes": ["Add the contract-control note to L02R02."],
+        }, {"L02R01", "L02R02", "L02R03"})
+        self.assertFalse(response["passed"])
+        self.assertEqual(1, len(response["required_changes"]))
+
+    def test_lesson_three_document_comparison_uses_verified_source(self) -> None:
+        visual = {
+            "requirement_id": "L03R03",
+            "visual_type": "deterministic-diagram",
+            "diagram_type": "process-flow",
+            "diagram_nodes": [{"title": "Wrong", "detail": "Fallback"}],
+        }
+        normalized = production.normalize_lesson_three_source_claim(visual)
+        self.assertEqual("trusted-source-image", normalized["visual_type"])
+        self.assertEqual("verified", normalized["source_status"])
+        self.assertEqual([], normalized["diagram_nodes"])
+        self.assertIn("Addendum A-02", normalized["learning_claim"])
+        self.assertIn("approved submittal does not replace", normalized["learning_claim"])
+
+    def test_lesson_marker_normalizer_removes_unmapped_and_shortens_purpose(self) -> None:
+        lesson = {
+            "visual_insertions": [
+                {"requirement_id": "L02R01", "learning_job": "Show the mapped relationship " + "clearly " * 40}
+            ]
+        }
+        draft = "\n".join([
+            "# Section 01 - Work",
+            "<!-- VISUAL_REQUIRED: EXTRA-1 | Unmapped marker that must be removed -->",
+            "<!-- VISUAL_REQUIRED: L02R01 | An excessively long model-authored purpose -->",
+            "<!-- VISUAL_REQUIRED: L02R01 | Duplicate -->",
+        ])
+        normalized = production.normalize_visual_markers_for_lesson(draft, lesson)
+        markers = [line for line in normalized.splitlines() if "VISUAL_REQUIRED" in line]
+        self.assertEqual(1, len(markers))
+        self.assertIn("L02R01", markers[0])
+        self.assertNotIn("EXTRA-1", normalized)
+        self.assertLessEqual(len(markers[0].split("|", 1)[1].rsplit("-->", 1)[0].strip()), 180)
+
+    def test_lesson_three_visual_production_language_is_removed_and_anchor_moves(self) -> None:
+        draft = "\n".join([
+            "# Section 01 - Agreement",
+            "Use the **L03R01 visual** as the shown page reference. Details follow.",
+            "[Visual anchor: L03R01, annotated instructional agreement sample.]",
+            "# Section 02 - Documents",
+            "<!-- VISUAL_REQUIRED: L03R01 | misplaced -->",
+            "Inspect the annotated public project drawing for project identification, the drawing index, sheet organization, written references, graphic content, title block information, issue or drawing dates, and revision or issue blocks. Record a locator such as `T-1, General Notes/Drawing Notes/Location Site Map, title block`. This orientation example does not establish requirements for another project.",
+            "Apply the following as an instructional overlay on the L03R02 drawing image. Keep the authentic source sheet unchanged beneath it: do not edit, crop, recolor, or cover source text or graphics. Use high contrast outlined boxes, arrows, and numbered labels in a separate visual style, with a small key. Place labels outside the source content where possible and use short leaders when a field must be identified directly.",
+        ])
+        lesson = {"visual_insertions": [{"requirement_id": "L03R01", "learning_job": "Teach learners to locate agreement fields."}]}
+        corrected = production.normalize_reviewed_factual_language(draft)
+        normalized = production.normalize_visual_markers_for_lesson(corrected, lesson)
+        self.assertNotIn("L03R01 visual", normalized)
+        self.assertNotIn("Visual anchor", normalized)
+        self.assertNotIn("Inspect the annotated public project drawing", normalized)
+        self.assertIn("introduced and inspected in Section 04", normalized)
+        self.assertNotIn("Apply the following", normalized)
+        self.assertLess(normalized.index("VISUAL_REQUIRED: L03R01"), normalized.index("shown agreement sample"))
+
+    def test_visual_marker_after_hands_on_moves_before_exercise_in_same_section(self) -> None:
+        draft = "\n".join([
+            "# Section 04 - Conflicts",
+            "Teaching evidence appears here.",
+            "> **HANDS-ON EXAMPLE**",
+            "> Task:",
+            "> Inspect the evidence.",
+            "<!-- VISUAL_REQUIRED: L03R04 | misplaced -->",
+            "More explanation.",
+            "# Section 05 - Summary",
+        ])
+        lesson = {
+            "visual_insertions": [
+                {"requirement_id": "L03R04", "learning_job": "Show the safe response to conflicting information."}
+            ]
+        }
+        normalized = production.normalize_visual_markers_for_lesson(draft, lesson)
+        self.assertLess(normalized.index("VISUAL_REQUIRED: L03R04"), normalized.index("HANDS-ON EXAMPLE"))
+        self.assertEqual(1, normalized.count("VISUAL_REQUIRED: L03R04"))
+
+    def test_lesson_three_drawing_marker_moves_to_title_block_section(self) -> None:
+        draft = "\n".join([
+            "# Section 02 - Scope of work, specifications, drawings, schedules, and exhibits",
+            "<!-- VISUAL_REQUIRED: L03R02 | misplaced -->",
+            "Drawing overview.",
+            "# Section 04 - Title blocks, sheet numbers, dates, and revision information",
+            "A drawing title block identifies the sheet.",
+            "Source: Rolling Meadows Park District public construction drawings.",
+            "Inspection explanation.",
+        ])
+        lesson = {"visual_insertions": [{
+            "requirement_id": "L03R02",
+            "learning_job": "Inspect an index sheet and title block.",
+        }]}
+        normalized = production.normalize_visual_markers_for_lesson(draft, lesson)
+        section_four = normalized.index("# Section 04")
+        marker = normalized.index("VISUAL_REQUIRED: L03R02")
+        self.assertGreater(marker, section_four)
+        self.assertGreater(marker, normalized.index("Source: Rolling Meadows Park District"))
+        self.assertEqual(1, normalized.count("VISUAL_REQUIRED: L03R02"))
+
+    def test_missing_mapped_markers_are_restored_to_matching_sections(self) -> None:
+        draft = "\n".join([
+            "# Section 01 - The agreement and general conditions",
+            "Agreement explanation.",
+            "# Section 02 - Scope, specifications, drawings, and exhibits",
+            "Drawing explanation.",
+        ])
+        lesson = {"visual_insertions": [
+            {
+                "requirement_id": "L03R01",
+                "learning_job": "Locate agreement and general-conditions fields.",
+                "placement_hint": "The agreement and general conditions",
+            },
+            {
+                "requirement_id": "L03R02",
+                "learning_job": "Inspect drawings and sheet identity.",
+                "placement_hint": "Scope, specifications, drawings, and exhibits",
+            },
+        ]}
+        normalized = production.normalize_visual_markers_for_lesson(draft, lesson)
+        self.assertEqual(1, normalized.count("VISUAL_REQUIRED: L03R01"))
+        self.assertEqual(1, normalized.count("VISUAL_REQUIRED: L03R02"))
+        self.assertLess(normalized.index("VISUAL_REQUIRED: L03R01"), normalized.index("Agreement explanation."))
+        self.assertLess(normalized.index("VISUAL_REQUIRED: L03R02"), normalized.index("Drawing explanation."))
+
+    def test_visual_artifact_normalizer_removes_model_authored_image_paths(self) -> None:
+        draft = "\n".join([
+            "<!-- VISUAL_REQUIRED: L03R02 | Inspect the mapped drawing -->",
+            "![Unverified duplicate](assets/model invented path.png)",
+            "Production note: VISUAL_REQUIRED must be added near this paragraph.",
+            "Student-facing explanation.",
+        ])
+        normalized = production.normalize_visual_marker_artifacts(draft)
+        self.assertIn("VISUAL_REQUIRED: L03R02", normalized)
+        self.assertIn("Student-facing explanation.", normalized)
+        self.assertNotIn("![", normalized)
+        self.assertNotIn("assets/model invented path.png", normalized)
+        self.assertNotIn("Production note", normalized)
 
     def test_visual_retry_policy_uses_literal_reviewer_replacements(self) -> None:
         source = Path(production.__file__).read_text(encoding="utf-8")
@@ -1305,11 +1859,13 @@ Use these terms to distinguish roles.
 
     def test_callout_normalizer_repairs_flattened_hands_on_body(self) -> None:
         draft = (
-            "# Section 01 - Work\n\n> **HANDS-ON EXAMPLE**\n>\n"
+            "# Section 01 - Work\n\n"
+            "> **HANDS-ON EXAMPLE**\n>\n"
             "**Setup.** Use the records. **Supplied inputs.** * **Record A:** Current plan. "
             "* **Record B:** Old photo. **Task.** Decide what governs. "
             "**Actions.** 1. Check the revision. 2. Hold changed work. "
-            "**Answer/check.** The current plan governs.\n\nFollowing teaching prose.\n"
+            "**Answer/check.** The current plan governs.\n\n"
+            "Following teaching prose.\n"
         )
         normalized = production.normalize_callout_density(draft)
         self.assertIn("> - **Record A:** Current plan.", normalized)
@@ -1317,6 +1873,7 @@ Use these terms to distinguish roles.
         self.assertIn("> 1. Check the revision.", normalized)
         self.assertIn("> 2. Hold changed work.", normalized)
         self.assertIn("> Answer/check: The current plan governs.", normalized)
+        self.assertIn("\nFollowing teaching prose.", normalized)
         self.assertNotIn("Actions.** 1.", normalized)
 
     def test_callout_normalizer_unboxes_unapproved_labels(self) -> None:
@@ -1575,6 +2132,46 @@ Use document-control and wall-insulation records for the two-story addition.
         )
         self.assertEqual(["# Section 01 - Work"], response["target_headings"])
 
+    def test_reviewer_discards_blocker_not_grounded_in_exact_draft_quote(self) -> None:
+        draft = "# Section 01 - Work\n\nThe sheet number and complete title identify the drawing.\n"
+        hallucinated = production.normalize_reviewer_response(
+            "pedagogy_review",
+            {
+                "passed": False,
+                "findings": ["Rewrite the claimed phrase “all markers appear in Section 05” under # Section 01 - Work."],
+                "required_changes": ["Move every marker to its correct section."],
+            },
+            draft,
+        )
+        self.assertTrue(hallucinated["passed"])
+        grounded = production.normalize_reviewer_response(
+            "pedagogy_review",
+            {
+                "passed": False,
+                "findings": ["Under # Section 01 - Work, revise “The sheet number and complete title identify the drawing” because the claim is absolute."],
+                "required_changes": [],
+            },
+            draft,
+        )
+        self.assertFalse(grounded["passed"])
+        self.assertEqual(1, len(grounded["findings"]))
+
+    def test_citation_reviewer_cannot_invent_duplicate_reference(self) -> None:
+        draft = "# References\n\n- Federal Acquisition Regulation, Part 16, Types of Contracts.\n"
+        response = production.normalize_reviewer_response(
+            "citation_review",
+            {
+                "passed": False,
+                "findings": [
+                    "The same work is listed twice: “Federal Acquisition Regulation, Part 16, Types of Contracts” and “Federal Acquisition Regulatory Council. Federal Acquisition Regulation, Part 16—Types of Contracts.”"
+                ],
+                "required_changes": [],
+            },
+            draft,
+        )
+        self.assertTrue(response["passed"])
+        self.assertIn("No blocking issue remains", response["findings"][0])
+
     def test_reviewer_cannot_reject_unboxed_admonition_as_callout(self) -> None:
         response = production.normalize_reviewer_response(
             "design_review",
@@ -1686,6 +2283,8 @@ Use document-control and wall-insulation records for the two-story addition.
         prompt = production.reviewer_prompt("citation_review", seed, lesson, "# References\n- Work.", {"sources": []})
         self.assertIn("after the final `# References` heading", prompt)
         self.assertIn("teaching prose is not a bibliography defect", prompt)
+        self.assertIn("operator-permitted", prompt)
+        self.assertIn("Teaching-asset evidence", prompt)
 
     def test_design_review_allows_bold_teaching_lead_ins(self) -> None:
         seed = type("Seed", (), {"title": "Course"})()

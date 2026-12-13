@@ -146,12 +146,36 @@ def subtitle_content_overlap_issues(layout_rows: list[dict]) -> list[tuple[int, 
         body_starts = [
             box[1]
             for row in elements
-            if str(row.get("name") or "").startswith(("comparison-header-", "variance-header-"))
-            and not str(row.get("name") or "").startswith(("comparison-header-text-", "variance-header-text-"))
+            if (
+                str(row.get("name") or "").startswith(("comparison-header-", "variance-header-"))
+                and not str(row.get("name") or "").startswith(("comparison-header-text-", "variance-header-text-"))
+                or re.match(r"^row-1-(bar|row|card)$", str(row.get("name") or ""))
+            )
             and (box := bbox(row))
         ]
         if body_starts and min(body_starts) < subtitle_bottom:
             issues.append((slide, f"body starts at {min(body_starts):.0f}px before subtitle lane ends at {subtitle_bottom:.0f}px"))
+    return issues
+
+
+def awkward_single_word_wrap_issues(layout_rows: list[dict]) -> list[tuple[int, str]]:
+    """Reject prominent labels that PowerPoint splits inside one word."""
+    issues: list[tuple[int, str]] = []
+    for row in layout_rows:
+        name = str(row.get("name") or "")
+        text = str(row.get("text") or "").strip()
+        layout = row.get("textLayout") or {}
+        try:
+            line_count = int(layout.get("lineCount") or 0)
+        except (TypeError, ValueError):
+            continue
+        if (
+            line_count > 1
+            and re.match(r"^(process|row|check|card)-\d+-title$", name)
+            and text
+            and not re.search(r"\s", text)
+        ):
+            issues.append((int(row.get("slide", 0) or 0), f"`{name}` splits the single-word label `{text}` across {line_count} lines"))
     return issues
 
 
@@ -694,6 +718,12 @@ def run_checks(deck_path: Path, qa_path: Path | None = None) -> dict:
         findings.append(Finding("fail", "subtitle_content_clearance", f"Body content covers a wrapped subtitle: {subtitle_overlaps[:8]}."))
     else:
         findings.append(Finding("pass", "subtitle_content_clearance", "Wrapped subtitles remain clear of body content."))
+
+    awkward_wraps = awkward_single_word_wrap_issues(layout_rows)
+    if awkward_wraps:
+        findings.append(Finding("fail", "single_word_label_wrap", f"Prominent labels split inside a word: {awkward_wraps[:8]}."))
+    else:
+        findings.append(Finding("pass", "single_word_label_wrap", "Prominent single-word labels remain on one line."))
 
     # The renderer records the authoritative text boxes in the inspect file.
     # Revisioned render folders may be retained separately, so their absence

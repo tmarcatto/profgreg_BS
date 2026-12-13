@@ -661,11 +661,26 @@ def execute_worker_job(job_root: Path, job: dict[str, Any], *, backup_root: Path
         )
         if code != 0:
             raise RuntimeError(output or f"production_stage failed with exit code {code}")
+        request_subdir = "deck" if stage.endswith("deck") else "review"
+        waiting_for_operator = "Image request document:" in output or any(
+            (
+                ROOT
+                / "runs"
+                / str(course_slug)
+                / request_subdir
+                / f"lesson_{lesson:02d}_image_requests.json"
+            ).is_file()
+            for lesson in lessons
+        )
         artifacts = [
             {"kind": stage, "path": f"runs/{course_slug}", "created": True},
             {"kind": "timing_trace", "path": str(trace_path), "created": trace_path.exists()},
         ]
-        return update_job(job_root, job, artifacts=artifacts, timing_activities=timing_summary(trace_path), last_error=None)
+        updated = update_job(job_root, job, artifacts=artifacts, timing_activities=timing_summary(trace_path), last_error=None)
+        if waiting_for_operator:
+            updated["completion_state"] = "needs_approval"
+            updated["operator_message"] = "Production is waiting for the requested images in the web interface."
+        return updated
     if request_type == "video_generation":
         course_slug = str(job.get("course_slug") or "")
         lesson = int(job.get("lesson") or 0)
@@ -679,6 +694,19 @@ def execute_worker_job(job_root: Path, job: dict[str, Any], *, backup_root: Path
         source = (ROOT / source_path).resolve()
         if ROOT.resolve() not in source.parents or not source.is_file() or sha256_file(source) != source_hash:
             raise ValueError("Approved video presentation changed or is no longer available.")
+        if payload.get("engine") == "profissao_em_alta":
+            from greg_pa_video import approved_presentation
+            expected = approved_presentation(ROOT / "runs" / "_profissao_em_alta", course_slug, lesson)
+            if source != expected or locale != "pt":
+                raise ValueError("Vídeo exige a apresentação aprovada do Profissão em Alta em português.")
+            state_path = f"runs/_profissao_em_alta/{course_slug}/video_generator/lesson_{lesson:04d}.json"
+            if dry_run:
+                return update_job(job_root, job, artifacts=[{"kind":"video", "path":state_path, "created":False}], last_error=None)
+            command = ["python3", "tools/greg_pa_video.py", "--course", course_slug, "--lesson", str(lesson)]
+            code, output = run_command(command, ROOT, timeout_seconds=65 * 60, cancel_requested=lambda: worker_lane != "all" and worker_lane_paused(job_root, worker_lane))
+            if code != 0:
+                raise RuntimeError(output or f"Profissão em Alta video failed with exit code {code}")
+            return update_job(job_root, job, artifacts=[{"kind":"video", "path":state_path, "created":True}], last_error=None)
         if dry_run:
             return update_job(
                 job_root,
@@ -740,7 +768,13 @@ def process_one_worker_job(
         current = next((item for item in list_jobs(root) if item.get("job_id") == job_id), running)
         if current.get("state") == "cancelled":
             return {"processed": True, "job_id": job_id, "state": "cancelled", "artifacts": []}
-        completed = transition_job(root, job_id, "completed", note="worker completed job")
+        completion_state = str(executed.get("completion_state") or "completed")
+        completed = transition_job(
+            root,
+            job_id,
+            completion_state,
+            note=str(executed.get("operator_message") or "worker completed job"),
+        )
         timing = dict(executed.get("timing") or {})
         timing["queue_wait_ms"] = queue_wait_ms
         timing["worker_execution_ms"] = round((time.perf_counter() - execution_started) * 1000)
@@ -917,6 +951,7 @@ def create_backup(
         }
 
     backup_root.mkdir(parents=True, exist_ok=True)
+    pruned_archives = prune_scheduled_backups(backup_root) if label == "scheduled" else []
     with tarfile.open(archive_path, "w:gz") as archive:
         manifest["included_files"].extend(add_tree_to_archive(archive, SERVER_UPLOADS, "uploads"))
         manifest["included_files"].extend(add_tree_to_archive(archive, SERVER_OUTPUTS, "outputs"))
@@ -929,13 +964,33 @@ def create_backup(
     manifest["archive_sha256"] = sha256_file(archive_path)
     manifest["archive_size_bytes"] = archive_path.stat().st_size
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if label == "scheduled":
+        pruned_archives.extend(prune_scheduled_backups(backup_root))
     return {
         "passed": True,
         "backup_created": True,
         "archive": str(archive_path),
         "manifest": str(manifest_path),
         "manifest_data": manifest,
+        "pruned_archives": pruned_archives,
     }
+
+
+def prune_scheduled_backups(backup_root: Path, *, keep: int = 7) -> list[str]:
+    """Bound daily backup growth while retaining the newest recoverable set."""
+    root = safe_backup_root(backup_root)
+    archives = sorted(
+        root.glob("profgreg-backup-*-scheduled.tar.gz"),
+        key=lambda path: (path.stat().st_mtime, path.name),
+        reverse=True,
+    )
+    removed: list[str] = []
+    for archive in archives[max(1, keep):]:
+        manifest = archive.with_name(archive.name.removesuffix(".tar.gz") + ".manifest.json")
+        archive.unlink(missing_ok=True)
+        manifest.unlink(missing_ok=True)
+        removed.append(str(archive))
+    return removed
 
 
 def contains_all(text: str, values: list[str]) -> bool:

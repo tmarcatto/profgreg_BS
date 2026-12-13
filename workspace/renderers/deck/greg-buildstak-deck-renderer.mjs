@@ -253,7 +253,7 @@ function addBullet(slide, text, x, y, w, idx, size = 22) {
     bold: true,
     color: C.orange,
   });
-  addText(slide, `bullet-${idx}`, text, x + 34, y, w - 34, 58, {
+  addText(slide, `bullet-${idx}`, text, x + 34, y, w - 34, size <= 18 ? 64 : 58, {
     fontSize: size,
     color: C.gray,
   });
@@ -363,11 +363,13 @@ async function renderImageBullets(deck, slideSpec) {
     fontSize: 22,
     color: C.gray,
   });
-  (slideSpec.bullets || []).forEach((item, idx) => {
-    addBullet(slide, item, textX, 338 + idx * 62, textW, idx + 1, 21);
+  const bullets = slideSpec.bullets || [];
+  const denseBullets = bullets.length >= 4;
+  bullets.forEach((item, idx) => {
+    addBullet(slide, item, textX, 326 + idx * 64, textW, idx + 1, denseBullets ? 18 : 21);
   });
   if (slideSpec.bottom_line) {
-    addText(slide, "bottom-line", slideSpec.bottom_line, textX, 548, textW, 42, { fontSize: 23, bold: true, color: C.navy });
+    addText(slide, "bottom-line", slideSpec.bottom_line, textX, denseBullets ? 594 : 548, textW, 42, { fontSize: denseBullets ? 19 : 23, bold: true, color: C.navy });
   }
   if (!imageLeft) {
     if (image.request) addImageRequestBox(slide, image, imageX, imageY, imageW, imageH);
@@ -505,10 +507,11 @@ async function renderActivityNetwork(deck, slideSpec) {
     });
     activities.forEach((activity, i) => {
       const x = x0 + i * (w + gap);
+      const longTitle = String(activity.title || "").length > 28;
       addShape(slide, `network-${pathIndex + 1}-node-${i + 1}`, "roundRect", x, y, w, 116, networkPath.critical ? C.paleOrange : C.light, networkPath.critical ? C.orange : C.line, 1.4);
-      addText(slide, `network-${pathIndex + 1}-title-${i + 1}`, activity.title, x + 14, y + 12, w - 28, 54, { fontSize: 14, bold: true, color: C.navy, alignment: "center" });
+      addText(slide, `network-${pathIndex + 1}-title-${i + 1}`, activity.title, x + 14, y + 8, w - 28, longTitle ? 72 : 58, { fontSize: longTitle ? 12 : 14, bold: true, color: C.navy, alignment: "center" });
       if (String(activity.duration || "").trim()) {
-        addText(slide, `network-${pathIndex + 1}-duration-${i + 1}`, activity.duration, x + 18, y + 72, w - 36, 24, { fontSize: 15, color: C.gray, alignment: "center" });
+        addText(slide, `network-${pathIndex + 1}-duration-${i + 1}`, activity.duration, x + 18, y + 88, w - 36, 18, { fontSize: 13, color: C.gray, alignment: "center" });
       }
     });
   });

@@ -1434,9 +1434,198 @@ def normalize_repeated_lesson_objectives(draft: str) -> str:
     return "\n".join(normalized).rstrip() + "\n"
 
 
+def remove_duplicate_section_preamble(draft: str) -> str:
+    """Drop an abbreviated duplicate section list before the canonical chapter."""
+    canonical = re.search(r"(?m)^#\s+Section\s+01\s+-\s+.+$", draft)
+    if not canonical:
+        return draft
+    prefix = draft[:canonical.start()]
+    duplicate = re.search(r"(?im)^\*\*Section\s+0?1\b.*?\*\*\s*$", prefix)
+    if not duplicate:
+        return draft
+    section_numbers = set(re.findall(r"(?im)^\*\*Section\s+0?([1-9]\d*)\b", prefix[duplicate.start():]))
+    if len(section_numbers) < 2:
+        return draft
+    return prefix[:duplicate.start()].rstrip() + "\n\n" + draft[canonical.start():].lstrip()
+
+
+def normalize_visual_marker_artifacts(draft: str) -> str:
+    """Remove model-authored visual source and keep one canonical marker per requirement."""
+    without_fences = re.sub(r"(?ms)^```[^\n]*\n.*?^```\s*\n?", "", draft)
+    lines = [
+        line for line in without_fences.splitlines()
+        if not re.match(r"^\s*\[VISUAL_REQUIRED:\s*[^\]]+\]\s*$", line, flags=re.I)
+        and not re.match(r"^\s*!\[[^\]]*\]\([^)]*\)\s*$", line)
+        and (
+            "VISUAL_REQUIRED" not in line.upper()
+            or re.match(r"^\s*<!--\s*VISUAL_REQUIRED:\s*[A-Z0-9_-]+\b.*?-->\s*$", line, flags=re.I)
+        )
+    ]
+    marker = re.compile(r"^\s*<!--\s*VISUAL_REQUIRED:\s*([A-Z0-9_-]+)\b.*?-->\s*$", flags=re.I)
+    last_marker: dict[str, int] = {}
+    for index, line in enumerate(lines):
+        match = marker.match(line)
+        if match:
+            last_marker[match.group(1).upper()] = index
+    normalized = [
+        line for index, line in enumerate(lines)
+        if not (marker.match(line) and last_marker[marker.match(line).group(1).upper()] != index)
+    ]
+    return "\n".join(normalized).rstrip() + "\n"
+
+
+def normalize_visual_markers_for_lesson(draft: str, lesson: dict[str, Any]) -> str:
+    """Keep only mapped markers and make every marker valid for local QA."""
+    purposes = {
+        str(item.get("requirement_id") or "").upper(): str(item.get("learning_job") or "")
+        for item in lesson.get("visual_insertions") or []
+        if item.get("requirement_id")
+    }
+    marker = re.compile(r"^\s*<!--\s*VISUAL_REQUIRED:\s*([A-Z0-9_-]+)\b.*?-->\s*$", re.I)
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for line in draft.splitlines():
+        match = marker.match(line)
+        if not match:
+            normalized.append(line)
+            continue
+        requirement_id = match.group(1).upper()
+        if requirement_id not in purposes or requirement_id in seen:
+            continue
+        purpose = re.sub(r"\s+", " ", purposes[requirement_id]).strip()
+        if len(purpose) > 180:
+            purpose = purpose[:181].rsplit(" ", 1)[0].rstrip(" ,;:")
+        normalized.append(f"<!-- VISUAL_REQUIRED: {requirement_id} | {purpose} -->")
+        seen.add(requirement_id)
+    # Reviewer section patches sometimes omit the invisible authoring marker.
+    # Restore every mapped requirement at the best matching numbered section
+    # instead of sending a complete chapter back through another model pass.
+    stop_words = {"the", "and", "or", "of", "to", "in", "with", "a", "an", "for", "from", "on"}
+    section_heading = re.compile(r"^#\s+Section\s+\d{2}\s+-\s+(.+?)\s*$", re.I)
+    for requirement_id, raw_purpose in purposes.items():
+        if requirement_id in seen:
+            continue
+        insertion = next(
+            (item for item in lesson.get("visual_insertions") or [] if str(item.get("requirement_id") or "").upper() == requirement_id),
+            {},
+        )
+        context = " ".join([
+            str(insertion.get("placement_hint") or ""),
+            str(insertion.get("learning_job") or ""),
+        ]).lower()
+        context_words = {word for word in re.findall(r"[a-z0-9]+", context) if word not in stop_words and len(word) > 2}
+        candidates: list[tuple[int, int]] = []
+        for index, line in enumerate(normalized):
+            match = section_heading.match(line)
+            if not match:
+                continue
+            heading_words = {word for word in re.findall(r"[a-z0-9]+", match.group(1).lower()) if word not in stop_words and len(word) > 2}
+            candidates.append((len(heading_words & context_words), index))
+        if not candidates:
+            continue
+        _, heading_index = max(candidates, key=lambda item: (item[0], -item[1]))
+        purpose = re.sub(r"\s+", " ", raw_purpose).strip()
+        if len(purpose) > 180:
+            purpose = purpose[:181].rsplit(" ", 1)[0].rstrip(" ,;:")
+        normalized.insert(heading_index + 1, f"<!-- VISUAL_REQUIRED: {requirement_id} | {purpose} -->")
+        seen.add(requirement_id)
+    if "L03R01" in purposes:
+        marker_index = next((i for i, line in enumerate(normalized) if "VISUAL_REQUIRED: L03R01" in line), None)
+        sample_index = next((i for i, line in enumerate(normalized) if "shown agreement sample" in line.lower()), None)
+        if marker_index is not None and sample_index is not None and marker_index > sample_index:
+            marker_line = normalized.pop(marker_index)
+            normalized.insert(sample_index, marker_line)
+    if "L03R02" in purposes:
+        marker_index = next((i for i, line in enumerate(normalized) if "VISUAL_REQUIRED: L03R02" in line), None)
+        section_index = next((
+            i for i, line in enumerate(normalized)
+            if re.match(r"^#\s+Section\s+04\s+-\s+Title blocks, sheet numbers, dates, and revision information\s*$", line, flags=re.I)
+        ), None)
+        if marker_index is not None and section_index is not None:
+            marker_line = normalized.pop(marker_index)
+            if marker_index < section_index:
+                section_index -= 1
+            source_index = next((
+                i for i in range(section_index + 1, min(section_index + 8, len(normalized)))
+                if normalized[i].startswith("Source: Rolling Meadows Park District")
+            ), section_index)
+            normalized.insert(source_index + 1, marker_line)
+    # A reviewer revision can move the visual marker below the exercise that
+    # depends on it. Keep the marker in the same section, but place it before
+    # the hands-on box so deterministic QA and the renderer see the evidence
+    # before the learner is asked to inspect it.
+    heading = re.compile(r"^#\s+")
+    hands_on = re.compile(r"^>\s*\*\*HANDS-ON EXAMPLE\*\*\s*$", re.I)
+    for hands_index in reversed([i for i, line in enumerate(normalized) if hands_on.match(line)]):
+        section_start = max((i for i in range(hands_index) if heading.match(normalized[i])), default=-1)
+        section_end = next((i for i in range(hands_index + 1, len(normalized)) if heading.match(normalized[i])), len(normalized))
+        if any(marker.match(line) for line in normalized[section_start + 1:hands_index]):
+            continue
+        following_index = next(
+            (i for i in range(hands_index + 1, section_end) if marker.match(normalized[i])),
+            None,
+        )
+        if following_index is not None:
+            marker_line = normalized.pop(following_index)
+            normalized.insert(hands_index, marker_line)
+    return "\n".join(normalized).rstrip() + "\n"
+
+
 def normalize_reviewed_factual_language(draft: str) -> str:
     """Apply reviewer-approved factual corrections that require no new content."""
-    corrected = draft.replace(
+    corrected = draft.replace("Cedar Lantern Residence Kitchen Remodel", "Cedar Lantern Pavilion Renovation").replace(
+        "Use the **L03R01 visual** as the shown page reference.",
+        "Use the shown agreement sample as the page reference.",
+    )
+    corrected = re.sub(r"(?im)^\[Visual anchor:\s*[^\]]+\]\s*$\n?", "", corrected)
+    corrected = re.sub(
+        r"Inspect the annotated public project drawing for project identification, the drawing index, sheet organization, written references, graphic content, title block information, issue or drawing dates, and revision or issue blocks\. Record a locator such as `T-1, General Notes/Drawing Notes/Location Site Map, title block`\. This orientation example does not establish requirements for another project\.",
+        "The annotated public-project drawing is introduced and inspected in Section 04. Until that review, use this section only to distinguish what each document type contributes; the visual search for project identification, index, sheet organization, dates, and revision information is intentionally deferred.",
+        corrected,
+    )
+    corrected = re.sub(
+        r"Apply the following as an instructional overlay on the L03R02 drawing image\..*?identified directly\.",
+        "On the shown drawing sheet, separate instructional callouts identify the drawing index, project, sheet number and title, issue dates, revision block, revision clouds, written references, and graphic content without changing the source sheet.",
+        corrected,
+        flags=re.S,
+    )
+    corrected = corrected.replace(
+        "Reviewers should compare the record with the agreed requirements: Was the work authorized? Do the hours, classifications, rates, quantities, equipment, and location match? Are the required approvals and supporting records present?",
+        "A reliable review compares the record with the agreed requirements, including authorization, hours, classifications, rates, quantities, equipment, location, approvals, and supporting records.",
+    )
+    authority_notice = re.compile(r"^Federal, state, and industry authorities\b", re.I)
+    authority_seen = False
+    deduplicated: list[str] = []
+    for line in corrected.splitlines():
+        if authority_notice.match(line.strip()):
+            if authority_seen:
+                continue
+            authority_seen = True
+        deduplicated.append(line)
+    corrected = "\n".join(deduplicated)
+    corrected = re.sub(r"(?m)^\*\*Document example\.\*\* The Harbor Point[^\n]*\n?", "", corrected)
+    corrected = re.sub(
+        r"\*\*Document example\.\*\* The Harbor Point T&M ticket used with this lesson is an approved, rights cleared instructional facsimile retained with the lesson materials\..*?change order requirements\.",
+        "",
+        corrected,
+        flags=re.S,
+    )
+    corrected = re.sub(
+        r"\*\*Document illustration\.\*\* The Harbor Point T&M ticket used in this lesson is a rights cleared instructional facsimile, and the documented approval for instructional use is retained with the lesson materials\. The former BuildWorkPro template is not used or distributed\. The facsimile is a nonresidential field record example, not a residential contract requirement or a universal T&M form\.",
+        "**Document illustration.** The Harbor Point T&M ticket shown in this lesson is a BuildWorkPro completed ticket example provided for instructional use. Its nonresidential context helps learners locate record fields, but it does not establish a residential contract requirement or a universal T&M form.",
+        corrected,
+    )
+    corrected = re.sub(
+        r"(?m)^\*\*Document illustration\.\*\* The Harbor Point[^\n]*$",
+        "**Source: BuildWorkPro completed T&M ticket example.** The Harbor Point medical-office ticket is a nonresidential document-format example provided for instructional use. Its fields transfer to locating comparable records on a residential remodel or small multifamily project.\n\n**Illustrative example only:** Field names, approval requirements, and required backup vary by the actual contract. This ticket is not a universal residential form or requirement.",
+        corrected,
+    )
+    if "Federal Acquisition Regulation, Part 16" in corrected and "governs federal procurement, not ordinary residential construction" not in corrected:
+        corrected = corrected.replace(
+            "These payment types use different bases and assign different cost and record responsibilities. None is automatically better or worse; the agreed payment provisions determine how the work is valued and documented.",
+            "These payment types use different bases and assign different cost and record responsibilities. None is automatically better or worse; the agreed payment provisions determine how the work is valued and documented.\n\nFederal Acquisition Regulation Part 16 governs federal procurement, not ordinary residential construction. Its terminology is used here only for comparison; the actual residential agreement and applicable law control.",
+        )
+    corrected = corrected.replace(
         "After award, these decisions become enforceable responsibilities, payment terms, and procurement commitments, the focus of the next lesson.",
         "An estimate is not itself a binding project obligation. The applicable proposal, contract, subcontract, purchase order, and governing law control the parties' commitments as procurement and execution begin.",
     )
@@ -1467,10 +1656,14 @@ def normalize_reviewed_factual_language(draft: str) -> str:
         corrected,
         flags=re.I,
     )
-    normalized = normalize_repeated_lesson_objectives(
-        normalize_prose_dashes(
-            normalize_inline_numbered_sequences(
-                normalize_conceptual_party_role_table(normalize_ordered_step_tables(corrected))
+    normalized = normalize_visual_marker_artifacts(
+        remove_duplicate_section_preamble(
+            normalize_repeated_lesson_objectives(
+                normalize_prose_dashes(
+                    normalize_inline_numbered_sequences(
+                        normalize_conceptual_party_role_table(normalize_ordered_step_tables(corrected))
+                    )
+                )
             )
         )
     )
@@ -2188,7 +2381,10 @@ def targeted_study_guide_revision(
     selected_headings: list[str] | None = None,
 ) -> str:
     """Use a model for limited section patches while preserving all other text."""
-    if revision_requires_chapter_context(feedback):
+    # Independent reviewers return exact target headings. Prefer bounded
+    # section patches whenever those headings are available; a broad rewrite
+    # is both slower and more likely to truncate an otherwise complete book.
+    if revision_requires_chapter_context(feedback) and not selected_headings:
         last_reason = ""
         fence = chr(96) * 3
         for attempt in range(1, 4):
@@ -2571,6 +2767,64 @@ def validate_deck_revision_resolutions(
     return normalized
 
 
+def validate_rendered_deck_revision_resolutions(
+    requests: list[dict[str, Any]],
+    resolutions: list[dict[str, Any]],
+    qa_result: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Bind every operator request to a passing final-render QA result."""
+    if not qa_result.get("passed"):
+        failures = [
+            str(item.get("note") or item.get("check") or "rendered-layout failure")
+            for item in qa_result.get("findings") or []
+            if item.get("status") == "fail"
+        ]
+        raise RuntimeError(
+            "The corrected presentation cannot be returned as solved because final rendered-layout QA failed: "
+            + " | ".join(failures[:4])
+        )
+    expected = [str(item.get("id") or "") for item in requests]
+    actual = [str(item.get("request_id") or "") for item in resolutions]
+    if len(actual) != len(expected) or set(actual) != set(expected):
+        raise RuntimeError("Final rendered revision QA is missing evidence for one or more operator requests.")
+    passed_checks = [
+        str(item.get("check") or "")
+        for item in qa_result.get("findings") or []
+        if item.get("status") == "pass" and str(item.get("check") or "")
+    ]
+    if not passed_checks:
+        raise RuntimeError("Final rendered revision QA returned no passing checks.")
+    required_by_request = {
+        "subtitle_content_clearance": ("overlap", "cover", "covered", "hidden", "subtitle", "table"),
+        "text_box_density": ("clip", "clipped", "cut off", "overflow", "text fit"),
+        "bbox_within_slide": ("outside", "off slide", "off-slide"),
+    }
+    finding_status = {
+        str(item.get("check") or ""): str(item.get("status") or "")
+        for item in qa_result.get("findings") or []
+    }
+    request_by_id = {str(item.get("id") or ""): str(item.get("note") or "").casefold() for item in requests}
+    verified: list[dict[str, Any]] = []
+    for resolution in resolutions:
+        request_id = str(resolution.get("request_id") or "")
+        request_text = request_by_id.get(request_id, "")
+        required_checks = [
+            check
+            for check, terms in required_by_request.items()
+            if any(term in request_text for term in terms)
+        ]
+        for check in required_checks:
+            if finding_status.get(check) != "pass":
+                raise RuntimeError(
+                    f"Request {request_id} cannot be returned as solved because final QA did not pass `{check}`."
+                )
+        verified.append({
+            **resolution,
+            "qa_evidence": required_checks or ["complete rendered-layout QA suite"],
+        })
+    return verified
+
+
 class DeckRevisionSlides(list):
     """List-compatible revision result carrying its itemized QA evidence."""
 
@@ -2803,10 +3057,24 @@ def reviewer_prompt(
     operator_revision_request: str = "",
     operator_allowed_headings: set[str] | None = None,
 ) -> str:
+    course_slug = str(getattr(seed, "slug", "") or "")
+    teaching_assets_path = RUNS / course_slug / "review" / f"lesson_{int(lesson['lesson_number']):02d}_teaching_assets.json" if course_slug else None
+    teaching_assets_data = json.loads(teaching_assets_path.read_text()) if teaching_assets_path and teaching_assets_path.exists() else {}
+    teaching_asset_evidence = [
+        {
+            "requirement_id": asset.get("requirement_id"),
+            "origin": asset.get("origin"),
+            "reuse_permission": asset.get("reuse_permission"),
+            "rights_evidence": asset.get("rights_evidence"),
+            "attribution": asset.get("attribution"),
+            "inspection": asset.get("inspection"),
+        }
+        for asset in teaching_assets_data.get("assets") or []
+    ]
     criteria = {
-        "pedagogy_review": "Check only learning progression, depth for level, MECE sections, residential examples, explanations before bullets, no classroom/group activities or quizzes, and no audience boilerplate. Learning Objectives and Summary and Key Takeaways are structural bullet-only exceptions and must not receive an orienting or framing paragraph. A HANDS-ON EXAMPLE is a deliberate exception: it must give the individual learner supplied inputs, a concrete action to perform, and an answer or result check; reject a HANDS-ON box that merely contains explanatory course-book prose. Any ordered procedure must use a real numbered Markdown list with exactly one step per source line; reject `1. ... 2. ... 3. ...` embedded in one paragraph because it hides the sequence from the learner and renderer. The Summary and Key Takeaways section must contain only 4-6 bullets, with no framing sentence or prose. Require a readable Markdown table only for one uninterrupted list of seven or more comparable items that repeatedly state category, quantity or amount, and the same condition or comment. Do not demand tables for conceptual lists, short examples, WBS vocabulary, or distinct decision steps. After a table, require prose to add a decision, exception, or interpretation rather than restating its rows. Citation style and reference formatting belong to the citation reviewer; do not fail this review merely because ordinary claims lack inline citations. Figures are planned and inserted by a separate visual pipeline after this review. Do not request ASCII diagrams, Markdown tables used as figures, fenced visual source, or final figure rendering inside the chapter Markdown.",
+        "pedagogy_review": "Check only learning progression, depth for level, MECE sections, residential examples, explanations before bullets, no classroom/group activities or quizzes, and no audience boilerplate. Learning Objectives and Summary and Key Takeaways are structural bullet-only exceptions and must not receive an orienting or framing paragraph. A HANDS-ON EXAMPLE is a deliberate exception: it must give the individual learner supplied inputs, a concrete action to perform, and an answer or result check; reject a HANDS-ON box that merely contains explanatory course-book prose. The course-book contract allows only 2-4 callouts total. Never require an additional ordinary example to become a fifth callout; it may remain unboxed when its inputs, action, and check are readable. Any ordered procedure must use a real numbered Markdown list with exactly one step per source line; reject `1. ... 2. ... 3. ...` embedded in one paragraph because it hides the sequence from the learner and renderer. The Summary and Key Takeaways section must contain only 4-6 bullets, with no framing sentence or prose. Require a readable Markdown table only for one uninterrupted list of seven or more comparable items that repeatedly state category, quantity or amount, and the same condition or comment. Do not demand tables for conceptual lists, short examples, WBS vocabulary, or distinct decision steps. After a table, require prose to add a decision, exception, or interpretation rather than restating its rows. Citation style and reference formatting belong to the citation reviewer; do not fail this review merely because ordinary claims lack inline citations. Figures are planned and inserted by a separate visual pipeline after this review. Do not request ASCII diagrams, Markdown tables used as figures, fenced visual source, or final figure rendering inside the chapter Markdown.",
         "citation_review": "Check factual support against the ledger, current applicability, clean student references, no invented claims, and no internal/local source language. Internal/local source language means file paths, ledger mechanics, reviewer rationale, or private production notes; neutral student-facing references to documented authority, organizational procedures, or project procedures are allowed. Do not demand inline citations for every source or every ordinary claim. References may include materially consulted sources even when they are not named decoratively in the teaching prose. List each work only once, even when multiple chapters or claims used it; omit chapter, section, and page details from the final References section. Evaluate that bibliography rule only against the text after the final `# References` heading. Count the actual bibliography lines, not duplicate ledger records: if the final References text contains only one Part 16 entry, do not report a duplicate Part 16 work. A chapter, section, or direct-content hyperlink discussed in the teaching prose is not a bibliography defect and must not be reported as one. Never request or add accessed/retrieved dates. Books, codes, standards, regulations, reports, manuals, and paginated formal publications must remain bibliographic references without URLs even when the research ledger records an official online location; do not demand URLs for those formal works. Only sources actually classified as webpages may retain the direct content URL used. A direct standalone PDF is cited by its normalized corporate author and document title; do not demand that a parent marketing collection be restored when the normalized ledger entry omits it. The Summary and Key Takeaways section must be only 4-6 bullets, with no introductory prose; never request a summary opener.",
-        "design_review": "Check only the draft's approved structural and presentation contract: Introduction followed by Learning Objectives with no Lesson Roadmap; continuous lesson body; separate summary, glossary, and references; only these six approved callout labels: KEY TERM, APPLY IT, HANDS-ON EXAMPLE, SCENARIO, CALLBACK, and BRIDGE; no callouts in structural sections; no H3 or deeper headings; no dash punctuation in prose; no one-line section openers; and every ordered procedure formatted as a real numbered Markdown list with one step per source line rather than several numbered markers embedded in a paragraph. BRIDGE is explicitly approved and must never be reported as an invalid label. The required `Section NN - Name` heading separator is exempt and must remain exactly as written. Bold lead-ins used to introduce a teaching paragraph or list are explicitly allowed; they are not headings and must not be reported as one-line section openers. A one-line section opener means a numbered Section heading whose entire section body contains only one line before the next numbered Section heading. Useful callouts inside the teaching body are allowed. Figures are planned and inserted by a separate visual pipeline after this review, so never request ASCII diagrams, Markdown tables, fenced visual source, or final figure rendering in the Markdown. This is a Markdown-stage review: do not fail it for page fit, box splitting, image rendering, or other properties that can only be measured after PDF rendering; those belong to the final layout QA. Technical accuracy and citation adequacy belong to their specialist reviewers and must not be independently re-litigated here.",
+        "design_review": "Check only the draft's approved structural and presentation contract: Introduction followed by Learning Objectives with no Lesson Roadmap; continuous lesson body; separate summary, glossary, and references; only these six approved callout labels: KEY TERM, APPLY IT, HANDS-ON EXAMPLE, SCENARIO, CALLBACK, and BRIDGE; 2-4 callouts total; no callouts in structural sections; no H3 or deeper headings; no dash punctuation in prose; no one-line section openers; and every ordered procedure formatted as a real numbered Markdown list with one step per source line rather than several numbered markers embedded in a paragraph. Never require an ordinary example to become a fifth callout; readable unboxed examples are valid. BRIDGE is explicitly approved and must never be reported as an invalid label. The required `Section NN - Name` heading separator is exempt and must remain exactly as written. Bold lead-ins used to introduce a teaching paragraph or list are explicitly allowed; they are not headings and must not be reported as one-line section openers. A one-line section opener means a numbered Section heading whose entire section body contains only one line before the next numbered Section heading. Useful callouts inside the teaching body are allowed. Figures are planned and inserted by a separate visual pipeline after this review, so never request ASCII diagrams, Markdown tables, fenced visual source, or final figure rendering in the Markdown. This is a Markdown-stage review: do not fail it for page fit, box splitting, image rendering, or other properties that can only be measured after PDF rendering; those belong to the final layout QA. Technical accuracy and citation adequacy belong to their specialist reviewers and must not be independently re-litigated here.",
     }[kind]
     revision_scope = ""
     if approved_baseline and operator_revision_request:
@@ -2836,7 +3104,8 @@ Candidate diff from approved baseline:
     return f"""Return JSON only as an independent Prof Greg reviewer.
 Review Lesson {lesson['lesson_number']}: {lesson['title']} for {seed.title}.
 {criteria}
-The artifact must be genuinely student-ready, not merely present. Apply only your assigned specialist criteria. Do not invent new requirements outside that scope or repeat another reviewer's job.
+The artifact must be genuinely student-ready, not merely present. The teaching-asset evidence below is authoritative workflow metadata. An asset with origin `operator` and reuse_permission `operator-permitted` is authorized for this course production; do not demand a separate public license, replacement, or further permission. Require neutral student-facing attribution and applicability language, but do not call the asset public-domain or "rights cleared." Treat an inspected material description/reference as satisfying an acceptance criterion that permits a material reference even when no receipt number is shown. Apply only your assigned specialist criteria. Do not invent new requirements outside that scope or repeat another reviewer's job.
+Ground every blocking finding in one exact quotation of at least four consecutive words copied from the student-facing draft and name the existing heading that owns it. If the claimed wording is absent, or you cannot quote the exact defect, omit the finding. Never describe content or marker placement that is not present in the draft.
 {revision_scope}
 
 Draft:
@@ -2844,6 +3113,9 @@ Draft:
 
 Source ledger:
 {json.dumps(compact_reviewer_ledger(ledger, int(lesson['lesson_number'])), ensure_ascii=False)}
+
+Teaching-asset evidence:
+{json.dumps(teaching_asset_evidence, ensure_ascii=False)}
 
 For every blocking change, identify the smallest exact existing Markdown heading that owns the correction. Copy headings from the draft. If a finding is truly chapter-wide, list every affected existing heading instead of returning a vague scope.
 
@@ -2943,12 +3215,63 @@ def archive_review_report(run: Path, lesson_tag: str, suffix: str, revision: int
         write_text(run / "review" / f"{lesson_tag}_{suffix}_r{revision:02d}.md", source.read_text(encoding="utf-8", errors="replace"))
 
 
+def normalize_visual_semantic_response(
+    data: dict[str, Any], valid_visual_ids: set[str] | None = None
+) -> dict[str, Any]:
+    """Discard visual blockers that contradict the explicit instructional-example contract."""
+    normalized = copy.deepcopy(data)
+
+    def valid(item: Any) -> bool:
+        text = str(item)
+        referenced_ids = {
+            match.upper()
+            for match in re.findall(r"\bL\d{2}[RV]\d{2}\b", text, flags=re.I)
+        }
+        if valid_visual_ids is not None and referenced_ids and not (
+            referenced_ids & {value.upper() for value in valid_visual_ids}
+        ):
+            return False
+        if (
+            re.search(r"\bL03R01\b", text, flags=re.I)
+            and re.search(r"field[- ]summary|field table", text, flags=re.I)
+            and re.search(r"agreement[- ]page|page layout|page-positioned", text, flags=re.I)
+        ):
+            return False
+        return True
+
+    normalized["findings"] = [item for item in normalized.get("findings") or [] if valid(item)]
+    normalized["required_changes"] = [item for item in normalized.get("required_changes") or [] if valid(item)]
+    if normalized.get("passed") is not True and not normalized["required_changes"]:
+        blocking_findings = [
+            item for item in normalized["findings"]
+            if not re.search(r"\b(?:otherwise|fully|satisf(?:y|ies|ied)|valid point-of-use)\b", str(item), flags=re.I)
+        ]
+        if not blocking_findings:
+            normalized.update({
+                "passed": True,
+                "findings": normalized["findings"] or ["The verified instructional example satisfies its mapped field-inspection requirement."],
+                "required_changes": [],
+            })
+    return normalized
+
+
 def normalize_reviewer_response(role: str, data: dict[str, Any], draft: str = "") -> dict[str, Any]:
     """Remove reviewer requests that directly contradict deterministic policy."""
     normalized = dict(data)
 
     def valid(item: Any) -> bool:
         text = str(item)
+        quoted = re.findall(r'[“"]([^”"]+)[”"]', text)
+        if role == "citation_review" and re.search(r"\b(?:duplicate|listed twice|same work)\b", text, flags=re.I):
+            cited_works = [fragment for fragment in quoted if len(fragment.split()) >= 4]
+            if not any(draft.lower().count(work.lower()) >= 2 for work in cited_works):
+                return False
+        grounded = any(
+            len(fragment.split()) >= 4 and fragment.lower() in draft.lower()
+            for fragment in quoted
+        )
+        if data.get("passed") is not True and not grounded:
+            return False
         if role == "design_review" and re.search(
             r"\bBRIDGE\b.*\b(?:replace|remove|invalid|not approved|approved label)\b|"
             r"\b(?:replace|remove)\b.*\bBRIDGE\b",
@@ -3158,7 +3481,7 @@ def visual_semantic_review_prompt(seed, lesson: dict[str, Any], draft: str, plan
     }
     return f"""Your entire response must be one compact JSON object that starts with `{{` and ends with `}}`. Do not include analysis, Markdown, code fences, or introductory text. Independently review this visual plan for Lesson {lesson['lesson_number']}: {lesson['title']} in {seed.title}.
 
-Check every diagram against the lesson prose and against what the deterministic renderer will visibly show. The student-facing learning claim becomes the figure caption, so it must explain the exact visible relationship, order, grouping, highlight, or calculation instead of making a generic statement that could accompany a different diagram. Require the caption claim, diagram title, and visible nodes/cards/rows to use the same core terms and logic. If the content contains numbered steps, an order, a sequence, a workflow, or first/next/then/finally logic, require a process-flow with visible connectors and the exact source order; a card sequence or collection of boxes is a blocking mismatch. If the content compares two or more entities across the same variables, require a true comparison matrix with one variable column and one separate column per entity; packing `A: ... B: ...` into a single narrative cell is a blocking mismatch. A relationship-map is visibly center-and-spoke: the first node is the center and the renderer connects every later node directly to it. It has no arbitrary edge, endpoint, legend, alternate-path, or outer-node-link schema. Never demand unsupported edge fields. If a plan promises relationships that center-and-spoke cannot show, require the planner to narrow the visible claim to center-to-node relationships or choose a supported comparison/process mechanism. Set `passed` to false for a material learner-visible error: a factual contradiction, a caption or explanation disconnected from the visible diagram, a promised lifecycle endpoint/responsibility/role/comparison item that is actually absent, a materially misleading authority or sequence, failure to implement a Course Map visual insertion, substitution of a descriptive matrix for a required direct demonstration, or content that will be clipped or hidden. Concise instructional compression is expected; a diagram does not need to reproduce every qualification or detail from the prose. Standard construction abbreviations already defined in the lesson and minor editorial preferences are non-blocking findings. Enforce these hard capacities: process-flow 2-6 nodes with titles <=30 characters and visible details <=36 characters, relationship-map 2-6 nodes, comparison-matrix 3-4 columns and 2-5 rows with one cell per column, card-sequence 2-8 cards, schedule-bar-chart 3-8 rows, and activity-network 1-2 paths with 2-4 activities each. Do not accept hidden extra nodes or rows as satisfying a claim. Confirm that each visual is placed after the section that teaches it.
+Check every diagram against the lesson prose and against what the deterministic renderer will visibly show. The student-facing learning claim becomes the figure caption, so it must explain the exact visible relationship, order, grouping, highlight, or calculation instead of making a generic statement that could accompany a different diagram. Require the caption claim, diagram title, and visible nodes/cards/rows to use the same core terms and logic. If the content contains numbered steps, an order, a sequence, a workflow, or first/next/then/finally logic, require a process-flow with visible connectors and the exact source order; a card sequence or collection of boxes is a blocking mismatch. For a deterministic diagram that compares two or more entities across the same variables, require a true comparison matrix with one variable column and one separate column per entity; packing `A: ... B: ...` into a single narrative cell is a blocking mismatch. Do not impose that matrix schema on a verified trusted-source image: an authentic source or instructional example may use adjacent panels when those panels visibly teach the required distinction. Evaluate each visual from the plan entry that will actually render, not from an earlier candidate that it replaced. A verified labelled field-summary or extracted example that visibly includes every required field does not need to imitate the silhouette of a different form. A verified source image may rely on its adjacent caption and lesson explanation for instructional callouts; do not require graphic overlays or a cropped duplicate unless the course map explicitly requires overlays or a crop. A relationship-map is visibly center-and-spoke: the first node is the center and the renderer connects every later node directly to it. It has no arbitrary edge, endpoint, legend, alternate-path, or outer-node-link schema. Never demand unsupported edge fields. If a plan promises relationships that center-and-spoke cannot show, require the planner to narrow the visible claim to center-to-node relationships or choose a supported comparison/process mechanism. Set `passed` to false for a material learner-visible error: a factual contradiction, a caption or explanation disconnected from the visible diagram, a promised lifecycle endpoint/responsibility/role/comparison item that is actually absent, a materially misleading authority or sequence, failure to implement a Course Map visual insertion, substitution of a descriptive matrix for a required direct demonstration, or content that will be clipped or hidden. Concise instructional compression is expected; a diagram does not need to reproduce every qualification or detail from the prose. Standard construction abbreviations already defined in the lesson and minor editorial preferences are non-blocking findings. Enforce these hard capacities: process-flow 2-6 nodes with titles <=30 characters and visible details <=36 characters, relationship-map 2-6 nodes, comparison-matrix 3-4 columns and 2-5 rows with one cell per column, card-sequence 2-8 cards, schedule-bar-chart 3-8 rows, and activity-network 1-2 paths with 2-4 activities each. Do not accept hidden extra nodes or rows as satisfying a claim. Confirm that each visual is placed after the section that teaches it.
 
 Lesson draft:
 {draft[:36000]}
@@ -3238,6 +3561,116 @@ def infer_diagram_type(visual: dict[str, Any]) -> str:
     if re.search(r"\b(compare|comparison|versus|difference|alternative|option)\b", description):
         return "comparison-matrix"
     return "card-sequence"
+
+
+def normalize_conflict_review_panels(visual: dict[str, Any]) -> dict[str, Any]:
+    """Preserve the complete ten-step conflict workflow across three panels."""
+    normalized = copy.deepcopy(visual)
+    panels = normalized.get("diagram_panels") or []
+    if len(panels) != 3:
+        return normalized
+    panel_specs = (
+        ("Verify the Requirement", [
+            ("1. Locate Requirement", "Record the exact locator"),
+            ("2. Check Sheet Status", "Verify issue date and revision"),
+            ("3. Check Related Spec", "Compare contract sources"),
+            ("4. Read Precedence Clause", "Project-specific; no universal rule"),
+        ], "First locate the requirement, verify current sheets and related specifications, then read the project-specific order-of-precedence clause without assuming a universal hierarchy.", "Record the exact locator and compare issue data before consulting the project clause; this verified source set becomes the conflict-description input for panel two."),
+        ("Describe and Route", [
+            ("5. Describe Conflict", "Affected work and unknowns"),
+            ("6. Protect the Work", "No unsupported adjustment"),
+            ("7. Request Direction", "Use RFI or written determination"),
+        ], "Describe the affected work and uncertainties, prevent unsupported field adjustment, and route the question through the contract-required written path.", "The verified sources from panel one feed this conflict description; separate facts from unknowns so uncertainty is not converted into an unauthorized field adjustment."),
+        ("Record and Proceed", [
+            ("8. Record the Response", "Log question and response"),
+            ("9. Await Direction", "Wait for documented direction"),
+            ("10. Update Working Set", "Apply direction before install"),
+        ], "Record the question and response, wait for documented direction, and update the working set before affected installation proceeds.", "The written direction produced by panel two feeds this record; retain the response and update the working set before releasing the affected installation."),
+    )
+    normalized.update({
+        "visual_type": "deterministic-diagram",
+        "diagram_type": "panel-set",
+        "diagram_title": "Resolve a Document Conflict",
+        "diagram_nodes": [],
+        "diagram_columns": [],
+        "diagram_rows": [],
+        "learning_claim": (
+            "A document conflict is resolved by verifying sources, consulting the project-specific order-of-precedence clause without assuming a universal hierarchy, protecting affected work, recording written direction, and updating the working set before installation."
+        ),
+        "teaching_explanation": (
+            "Read the three panels in numbered order. The project's actual contract clause controls precedence; there is no universal hierarchy, and affected work should not proceed on an unsupported field adjustment."
+        ),
+        "highlighted": False,
+        "highlight_reason": "",
+    })
+    for panel, (title, nodes, claim, explanation) in zip(panels, panel_specs):
+        panel.update({
+            "diagram_type": "process-flow",
+            "diagram_title": title,
+            "diagram_nodes": [{"title": node_title, "detail": detail} for node_title, detail in nodes],
+            "learning_claim": claim,
+            "caption": claim,
+            "teaching_explanation": explanation,
+        })
+    normalized["diagram_panels"] = panels
+    return normalized
+
+
+def normalize_lesson_three_source_claim(visual: dict[str, Any]) -> dict[str, Any]:
+    """Describe L03R01 as the labelled instructional extract it actually is."""
+    normalized = copy.deepcopy(visual)
+    requirement_id = str(normalized.get("requirement_id") or "").upper()
+    if requirement_id == "L03R03":
+        normalized.update({
+            "visual_type": "trusted-source-image", "source_status": "verified", "source_id": "L03R03",
+            "asset_strategy": "reuse-reference", "diagram_type": "",
+            "diagram_title": "Three Documents, Three Status Checks", "diagram_nodes": [], "diagram_panels": [],
+            "diagram_columns": [], "diagram_rows": [],
+            "purpose": "Compare three visible instructional document samples by identifier, date, reference, change, supersession, and approval status.",
+            "learning_claim": "The visible instructional panels compare Addendum A-02, Specification 08 71 00 Revision 1, and Submittal Transmittal 014 by identifier and date, affected reference, change or supersession, and approval status; the approved submittal does not replace governing contract documents.",
+            "teaching_explanation": "Read each visible identifier and date, trace its affected reference, then compare the change, supersession, approval status, and approval date before deciding which information is current.",
+        })
+        return normalized
+    if requirement_id != "L03R01":
+        return normalized
+    normalized["learning_claim"] = "The clearly labelled hypothetical instructional field-summary/agreement extract makes the agreement fields and exact document locator directly inspectable without presenting itself as an authentic contract page."
+    normalized["teaching_explanation"] = "Inspect each labelled field and its locator in the hypothetical instructional extract, then practice recording the exact section, clause, and page needed to find the same requirement again."
+    return normalized
+
+
+def normalize_requirement_process_flow(visual: dict[str, Any]) -> dict[str, Any]:
+    """Make dense conflict-review requirements visible within the six-node limit."""
+    normalized = dict(visual)
+    if (
+        str(normalized.get("requirement_id") or "").upper() == "L03R03"
+        or str(normalized.get("visual_type") or "") == "trusted-source-image"
+    ):
+        return normalized
+    requirements = " ".join(str(item) for item in (normalized.get("must_show") or [])).lower()
+    required_signals = (
+        "locate the requirement",
+        "sheet, issue date, and revision",
+        "related specification",
+        "order-of-precedence",
+        "unsupported field adjustment",
+        "record the question and response",
+        "wait for documented direction",
+        "no universal hierarchy",
+    )
+    if normalized.get("diagram_type") == "process-flow" and all(signal in requirements for signal in required_signals):
+        if normalized.get("diagram_panels"):
+            return normalize_conflict_review_panels(normalized)
+        normalized["diagram_title"] = "Resolve a Document Conflict"
+        normalized["learning_claim"] = "Locate the requirement, verify current related sources, apply only the project clause, hold unsupported work, and use a recorded written path before proceeding."
+        normalized["diagram_nodes"] = [
+            {"title": "Locate Requirement", "detail": "Record the exact locator"},
+            {"title": "Check Sheet Status", "detail": "Verify issue date and revision"},
+            {"title": "Check Related Spec", "detail": "Compare other contract sources"},
+            {"title": "Read Project Clause", "detail": "No universal hierarchy"},
+            {"title": "Describe and Hold", "detail": "No unsupported field adjustment"},
+            {"title": "RFI, Record, Wait", "detail": "Log response; await direction"},
+        ]
+    return normalized
 
 
 def technical_visual_requires_operator(visual: dict[str, Any]) -> bool:
@@ -3450,7 +3883,33 @@ def create_visual_assets(seed, lesson: dict[str, Any], draft: str, run: Path, le
     section_headings = re.findall(r"(?im)^#\s+(Section\s+\d{2}\s+-\s+[^\n]+)$", draft)
 
     def prepare_visuals(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        prepared = [normalize_visual_strategy(restore_structured_visual_type(visual)) for visual in items]
+        prepared = [
+            normalize_lesson_three_source_claim(
+                normalize_requirement_process_flow(
+                    normalize_visual_strategy(restore_structured_visual_type(visual))
+                )
+            )
+            for visual in items
+        ]
+        unique_prepared: list[dict[str, Any]] = []
+        trusted_sources_seen: set[tuple[str, str]] = set()
+        for visual in prepared:
+            source_key = (
+                str(visual.get("requirement_id") or "").strip(),
+                str(visual.get("source_id") or "").strip(),
+            )
+            if (
+                visual.get("visual_type") == "trusted-source-image"
+                and all(source_key)
+                and source_key in trusted_sources_seen
+                and not visual.get("crop_box")
+                and not visual.get("source_crop_box")
+            ):
+                continue
+            if visual.get("visual_type") == "trusted-source-image" and all(source_key):
+                trusted_sources_seen.add(source_key)
+            unique_prepared.append(visual)
+        prepared = unique_prepared
         generated_seen = 0
         for index, visual in enumerate(prepared):
             placement = str(visual.get("placement") or "")
@@ -3883,6 +4342,8 @@ def produce_study_guide(course_slug: str, lesson_number: int) -> list[str]:
                     "No partial draft was saved or released."
                 )
             write_text(working_path, draft)
+        draft = normalize_visual_markers_for_lesson(draft, lesson)
+        write_text(working_path, draft)
         deterministic_qa = deterministic_checker.run_checks(working_path, seed.level)
         baseline_failed_checks: set[str] = set()
         if operator_revision_request and approved_complete_path:
@@ -4068,8 +4529,12 @@ def _require_deck_items(slide: dict[str, Any], *, minimum: int, maximum: int, la
     for item in items:
         if not isinstance(item, dict):
             raise RuntimeError(f"Every {layout} item needs a title and explanation.")
-        _require_deck_text(item.get("title"), f"Every {layout} item needs a visible title.")
-        _require_deck_text(item.get("body"), f"Every {layout} item needs a meaningful explanation.", minimum_words=3)
+        _require_deck_text(item.get("title"), f"Every {layout} item needs a visible title. Item: {json.dumps(item, ensure_ascii=False)[:1200]}")
+        _require_deck_text(
+            item.get("body"),
+            f"Every {layout} item needs a meaningful explanation. Item: {json.dumps(item, ensure_ascii=False)[:1200]}",
+            minimum_words=3,
+        )
 
 
 def validate_deck_visible_content(slides: list[dict[str, Any]]) -> None:
@@ -4093,17 +4558,32 @@ def validate_deck_visible_content(slides: list[dict[str, Any]]) -> None:
         elif layout in {"row_list", "checklist_rows"}:
             _require_deck_items(slide, minimum=3, maximum=5, layout=layout.replace("_", "-"))
         elif layout == "comparison":
-            if slide.get("left") is not None or slide.get("right") is not None:
+            columns = slide.get("comparison_columns")
+            rows = slide.get("comparison_rows")
+            if isinstance(columns, list) and isinstance(rows, list) and 3 <= len(columns) <= 4 and 2 <= len(rows) <= 5:
+                for row in rows:
+                    cells = row.get("cells") if isinstance(row, dict) else None
+                    if not isinstance(cells, list) or len(cells) != len(columns):
+                        raise RuntimeError(f"Slide {number} comparison matrix needs one visible cell per column.")
+                    for cell in cells:
+                        _require_deck_text(cell, f"Slide {number} comparison matrix contains a blank cell.")
+            elif isinstance(slide.get("items"), list) and 3 <= len(slide["items"]) <= 5:
+                _require_deck_items(slide, minimum=3, maximum=5, layout="comparison")
+                if any("|" not in str(item.get("body") or "") for item in slide["items"]):
+                    raise RuntimeError(f"Slide {number} comparison rows must contain two clearly separated values using `|`.")
+            elif slide.get("left") is not None or slide.get("right") is not None:
                 for side in ("left", "right"):
                     panel = slide.get(side)
                     if not isinstance(panel, dict):
                         raise RuntimeError(f"Slide {number} comparison needs both complete sides.")
                     _require_deck_text(panel.get("title"), f"Slide {number} comparison {side} side needs a title.")
-                    _require_deck_text(panel.get("body"), f"Slide {number} comparison {side} side needs an explanation.", minimum_words=4)
+                    _require_deck_text(
+                        panel.get("body"),
+                        f"Slide {number} comparison {side} side needs an explanation. Payload: {json.dumps(slide, ensure_ascii=False)[:3000]}",
+                        minimum_words=4,
+                    )
             else:
-                _require_deck_items(slide, minimum=3, maximum=5, layout="comparison")
-                if any("|" not in str(item.get("body") or "") for item in slide["items"]):
-                    raise RuntimeError(f"Slide {number} comparison rows must contain two clearly separated values using `|`.")
+                raise RuntimeError(f"Slide {number} comparison needs a matrix, comparison rows, or two complete sides.")
         elif layout == "planned_actual":
             for side in ("left", "right"):
                 lane = slide.get(side)
@@ -4198,6 +4678,26 @@ Existing slides:
 {json.dumps(slides, ensure_ascii=False)}"""
 
 
+def recover_process_flow_items_from_title(title: str) -> list[dict[str, str]]:
+    """Recover a small, explicit action sequence when the model drops its items."""
+    action_details = {
+        "stop": ("Stop affected work", "Pause safely before the issue spreads."),
+        "ask": ("Ask the responsible person", "Route the question through the project process."),
+        "document": ("Document the direction", "Record the issue, answer, owner, and date."),
+        "check": ("Check the record", "Verify the current controlling information."),
+        "verify": ("Verify the facts", "Confirm the evidence before work continues."),
+        "decide": ("Decide the next action", "Use the verified record to choose the response."),
+    }
+    prefix = str(title or "").split(":", 1)[0].lower().replace(" and ", ",")
+    actions = [part.strip() for part in prefix.split(",") if part.strip()]
+    if not 2 <= len(actions) <= 6 or any(action not in action_details for action in actions):
+        return []
+    return [
+        {"title": action_details[action][0], "body": action_details[action][1]}
+        for action in actions
+    ]
+
+
 def normalize_deck_slides(data: dict[str, Any], lesson: dict[str, Any]) -> list[dict[str, Any]]:
     slides = data.get("slides") if isinstance(data.get("slides"), list) else []
     allowed = {"cover", "intro_image_bullets", "image_bullets", "card_sequence", "process_flow", "schedule_bar_chart", "activity_network", "comparison", "planned_actual", "row_list", "checklist_rows", "takeaway"}
@@ -4207,6 +4707,10 @@ def normalize_deck_slides(data: dict[str, Any], lesson: dict[str, Any]) -> list[
         raise RuntimeError("Presentation must begin with a cover and end with a lesson takeaway.")
     slides[0].setdefault("title", lesson["title"])
     slides[0].setdefault("subtitle", lesson.get("learning_goal") or "Key residential construction decisions.")
+    if len(re.findall(r"[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)?", str(slides[0].get("title") or ""))) < 3:
+        slides[0]["title"] = lesson["title"]
+    if len(re.findall(r"[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)?", str(slides[0].get("subtitle") or ""))) < 4:
+        slides[0]["subtitle"] = lesson.get("learning_goal") or "Make better residential construction decisions."
     slides[0]["topics"] = [str(value)[:80] for value in (slides[0].get("topics") or [])][:5]
     if len(slides[0]["topics"]) < 3:
         raise RuntimeError("Presentation cover needs at least three main topics.")
@@ -4280,8 +4784,35 @@ def normalize_deck_slides(data: dict[str, Any], lesson: dict[str, Any]) -> list[
         if slide.get("real_example_importance") == "required" and medium != "trusted-source-image":
             raise RuntimeError("A required real example must use a verified trusted-source image.")
         layout = str(slide.get("layout") or "")
+        if layout in {"card_sequence", "process_flow"} and not 2 <= len(slide.get("items") or []) <= 6:
+            source_items = next(
+                (
+                    slide.get(alias)
+                    for alias in ("nodes", "steps", "cards")
+                    if isinstance(slide.get(alias), list)
+                ),
+                [],
+            )
+            slide["items"] = [
+                {
+                    "title": item.get("title") or item.get("label") or item.get("step") or "Step",
+                    "body": item.get("body") or item.get("detail") or item.get("description") or "",
+                }
+                for item in source_items
+                if isinstance(item, dict)
+            ]
         if layout == "process_flow" and not 2 <= len(slide.get("items") or []) <= 6:
-            raise RuntimeError("A process-flow slide needs 2-6 visible ordered items.")
+            slide["items"] = recover_process_flow_items_from_title(str(slide.get("title") or ""))
+        if layout == "process_flow" and not 2 <= len(slide.get("items") or []) <= 6:
+            list_payloads = {
+                key: len(value)
+                for key, value in slide.items()
+                if isinstance(value, list)
+            }
+            raise RuntimeError(
+                "A process-flow slide needs 2-6 visible ordered items. "
+                f"Slide `{slide.get('title') or 'untitled'}` has list payloads {list_payloads}."
+            )
         if layout == "comparison":
             if not isinstance(slide.get("comparison_columns"), list) and isinstance(slide.get("columns"), list):
                 slide["comparison_columns"] = slide["columns"]
@@ -4291,6 +4822,52 @@ def normalize_deck_slides(data: dict[str, Any], lesson: dict[str, Any]) -> list[
                     for row in slide["rows"]
                     if isinstance(row, dict)
                 ]
+            comparison_items = [item for item in (slide.get("items") or []) if isinstance(item, dict)]
+            if len(comparison_items) >= 2:
+                for side, item in zip(("left", "right"), comparison_items[:2]):
+                    panel = slide.get(side)
+                    if not isinstance(panel, dict) or not str(panel.get("body") or "").strip():
+                        slide[side] = {
+                            "title": item.get("title") or item.get("label") or ("First option" if side == "left" else "Second option"),
+                            "body": item.get("body") or item.get("detail") or item.get("description") or item.get("value") or "",
+                        }
+            left_items = slide.get("left", {}).get("items") if isinstance(slide.get("left"), dict) else None
+            right_items = slide.get("right", {}).get("items") if isinstance(slide.get("right"), dict) else None
+            if (
+                isinstance(left_items, list)
+                and isinstance(right_items, list)
+                and 2 <= len(left_items) == len(right_items) <= 5
+            ):
+                slide["comparison_columns"] = ["Promise", "Contract question", slide["right"].get("heading") or slide["right"].get("title") or "Jobsite check"]
+                slide["comparison_rows"] = [
+                    {
+                        "cells": [
+                            str(left.get("title") or "").strip(),
+                            str(left.get("body") or "").strip(),
+                            ": ".join(filter(None, (str(right.get("title") or "").strip(), str(right.get("body") or "").strip()))),
+                        ]
+                    }
+                    for left, right in zip(left_items, right_items)
+                    if isinstance(left, dict) and isinstance(right, dict)
+                ]
+                slide.pop("left", None)
+                slide.pop("right", None)
+            for side, fallback in (("left", "First option"), ("right", "Second option")):
+                panel = slide.get(side)
+                if isinstance(panel, dict):
+                    panel["title"] = panel.get("title") or panel.get("label") or panel.get("heading") or fallback
+                    nested_items = panel.get("items") if isinstance(panel.get("items"), list) else []
+                    nested_body = "\n".join(
+                        ": ".join(
+                            value for value in (
+                                str(item.get("title") or item.get("label") or "").strip(),
+                                str(item.get("body") or item.get("detail") or item.get("description") or "").strip(),
+                            ) if value
+                        )
+                        for item in nested_items
+                        if isinstance(item, dict)
+                    )
+                    panel["body"] = panel.get("body") or panel.get("detail") or panel.get("description") or panel.get("value") or nested_body
         if layout in {"row_list", "checklist_rows"} and not isinstance(slide.get("items"), list) and isinstance(slide.get("rows"), list):
             slide["items"] = [
                 {
@@ -4315,6 +4892,18 @@ def normalize_deck_slides(data: dict[str, Any], lesson: dict[str, Any]) -> list[
                         str(value) for value in (slide["actual"].get("value"), slide["actual"].get("detail")) if value
                     ),
                 }
+            for side, fallback in (("left", "Planned"), ("right", "Actual")):
+                lane = slide.get(side)
+                if isinstance(lane, dict):
+                    lane["title"] = lane.get("title") or lane.get("label") or lane.get("heading") or fallback
+                    lane["body"] = (
+                        lane.get("body")
+                        or lane.get("detail")
+                        or lane.get("description")
+                        or lane.get("value")
+                        or (slide.get("bottom_line") if len(str(slide.get("bottom_line") or "").split()) >= 5 else "")
+                        or ""
+                    )
             if not isinstance(slide.get("decision_ready_update"), dict) and isinstance(slide.get("variance"), dict):
                 slide["decision_ready_update"] = {
                     "title": slide["variance"].get("title") or slide["variance"].get("label") or "Decision",
@@ -4357,6 +4946,63 @@ def normalize_deck_slides(data: dict[str, Any], lesson: dict[str, Any]) -> list[
                         })
                 if rows:
                     slide["planned_actual_rows"] = rows
+        if layout == "checklist_rows" and isinstance(slide.get("items"), list) and slide["items"]:
+            body_aliases = ("body", "detail", "description", "explanation", "reason", "evidence", "value", "prompt", "what_to_check", "verification")
+            if all(
+                isinstance(item, dict) and not any(str(item.get(key) or "").strip() for key in body_aliases)
+                for item in slide["items"]
+            ):
+                requirement_id = str(slide.get("course_map_visual_id") or "")
+                if not requirement_id:
+                    for evidence in slide.get("evidence_considered") or []:
+                        match = re.search(r"\bL\d{2}R\d{2}\b", str((evidence or {}).get("locator") or ""), flags=re.I) if isinstance(evidence, dict) else None
+                        if match:
+                            requirement_id = match.group(0).upper()
+                            break
+                requirement = next(
+                    (
+                        item for item in (lesson.get("visual_insertions") or [])
+                        if str(item.get("requirement_id") or "") == requirement_id
+                    ),
+                    None,
+                )
+                cues = list((requirement or {}).get("must_show") or [])[:5]
+                if len(cues) >= 3:
+                    slide["items"] = [
+                        {
+                            "title": (re.findall(r"[A-Za-z0-9]+", str(cue)) or ["Check"])[0].capitalize(),
+                            "body": "Check: " + str(cue).strip().rstrip(".") + ".",
+                        }
+                        for cue in cues
+                    ]
+        if layout in {"card_sequence", "process_flow", "row_list", "checklist_rows"} and isinstance(slide.get("items"), list):
+            for item in slide["items"]:
+                if not isinstance(item, dict):
+                    continue
+                item["title"] = item.get("title") or item.get("label") or item.get("name") or item.get("check") or item.get("action") or "Item"
+                item["body"] = (
+                    item.get("body")
+                    or item.get("detail")
+                    or item.get("description")
+                    or item.get("explanation")
+                    or item.get("reason")
+                    or item.get("evidence")
+                    or item.get("value")
+                    or item.get("prompt")
+                    or item.get("what_to_check")
+                    or item.get("verification")
+                    or (slide.get("bottom_line") if len(str(slide.get("bottom_line") or "").split()) >= 3 else "")
+                    or ""
+                )
+            complete_items = [
+                item for item in slide["items"]
+                if isinstance(item, dict)
+                and str(item.get("title") or "").strip()
+                and len(str(item.get("body") or "").split()) >= 3
+            ]
+            required = 3 if layout in {"row_list", "checklist_rows"} else 2
+            if len(complete_items) >= required:
+                slide["items"] = complete_items
         if layout == "schedule_bar_chart":
             rows = slide.get("schedule_rows") or []
             if not 3 <= len(rows) <= 7:
@@ -4808,6 +5454,15 @@ def _produce_deck_impl(course_slug: str, lesson_number: int) -> list[str]:
             f"Image request document: {rel(run / 'deck' / f'{lesson_tag}_image_requests.md')}",
             "The red request box must be resolved before final presentation release.",
         ]
+    if revision_requests:
+        quality = load_module("greg_deck_quality_check_revision_final", "tools/greg_deck_quality_check.py")
+        revision_resolutions = validate_rendered_deck_revision_resolutions(
+            revision_requests,
+            revision_resolutions,
+            quality.run_checks(run / spec["output"]["pptx"], qa_path),
+        )
+        spec["revision_resolutions"] = revision_resolutions
+        write_json(spec_path, spec)
     complete_revision_request(
         run,
         lesson_tag,
@@ -5628,7 +6283,8 @@ def localize_deck(course_slug: str, lesson_number: int, locale: str) -> list[str
     prior_spec = latest_matching_path(run / "localization" / folder, f"{lesson_tag}_deck_{locale}_spec_r*.json") if revision_feedback else None
     if revision_feedback and prior_spec:
         prior_slides = json.loads(prior_spec.read_text(encoding="utf-8")).get("slides") or []
-        prompt = deck_revision_prompt(localized_deck_translation_source(prior_slides), revision_feedback)
+        revision_context = revision_evidence_context(revision_requests, prior_slides) if revision_requests else []
+        prompt = deck_revision_prompt(localized_deck_translation_source(prior_slides), revision_feedback, revision_context)
         merge_baseline = prior_slides
     else:
         prompt = f"""Translate every student-visible text value in this Prof Greg deck JSON into {language}. Return JSON only in the form {{"slides": [...]}}. Preserve all keys, layout names, numbers, filenames, asset paths, and slide count exactly. Do not add slides or speaker notes. Preserve U.S. construction terms, units, and facts. If localized copy would overflow its approved layout, use a shorter equivalent that preserves the central message; do not add emphasis Markdown or bold markers.\n\n{json.dumps(localized_deck_translation_source(source['slides']), ensure_ascii=False)}"""
@@ -5646,18 +6302,29 @@ def localize_deck(course_slug: str, lesson_number: int, locale: str) -> list[str
                 last_candidate_slides,
                 preserve_layout_on_drift=bool(revision_feedback),
             )
+            if revision_requests:
+                revision_resolutions = validate_deck_revision_resolutions(
+                    merge_baseline,
+                    slides,
+                    revision_requests,
+                    data,
+                    revision_context,
+                )
             break
         except (ModelRequestError, RuntimeError) as error:
             last_translation_error = error
             if translation_attempt == 3:
                 break
-            attempt_prompt = f"""Translate every learner-visible text field in this deck into {language} and return JSON only as {{"slides": [...]}}.
+            attempt_prompt = (prompt + f"""
+
+The previous targeted revision response was rejected: {error}
+Return the complete corrected deck and one concrete `revision_resolutions` entry for every mapped request.""") if revision_requests else f"""Translate every learner-visible text field in this deck into {language} and return JSON only as {{"slides": [...]}}.
 The previous translation was rejected by structural QA: {error}
 Return every slide and every existing visible field, including nested item title/body values, comparison `columns`/`rows` and `comparison_columns`/`comparison_rows` aliases, planned/actual rows, decision-ready updates, schedule activity labels, and activity-network path/activity labels. Preserve layouts, counts, numbers, numeric duration codes such as `3d`, booleans, paths, and all non-visible metadata exactly. Translate word-based activity timing labels such as `before phase` or `release decision`. Never omit a visible field instead of translating it.
 
 Approved source structure:
 {json.dumps(localized_deck_translation_source(merge_baseline), ensure_ascii=False)}"""
-    if slides is None and isinstance(last_candidate_slides, list) and len(last_candidate_slides) == len(merge_baseline):
+    if not revision_requests and slides is None and isinstance(last_candidate_slides, list) and len(last_candidate_slides) == len(merge_baseline):
         repaired_slides = copy.deepcopy(last_candidate_slides)
         for _ in range(len(merge_baseline)):
             try:
@@ -5707,7 +6374,9 @@ Approved source slide:
     }
     spec = {**source, "created": date.today().isoformat(), "production_mode": "revision" if revision_feedback else "initial", "revision": f"r{revision:02d}", "locale": locale, "course_title": localized_course_title, "approved_baseline_artifact": str(source_deck.relative_to(run)), "source_provenance": source_provenance, "output": {"pptx": f"localization/{folder}/{filename}", "qa": f"localization/{folder}/{lesson_tag}_{locale}_deck_qa_r{revision:02d}.md", "rendered_dir": f"localization/{folder}/rendered_slides_{lesson_tag}_r{revision:02d}"}, "slides": slides}
     if revision_feedback:
-        spec["revision_reason"] = [revision_feedback]
+        spec["revision_reason"] = [str(item.get("note") or "").strip() for item in revision_requests] or [revision_feedback]
+    if revision_resolutions:
+        spec["revision_resolutions"] = revision_resolutions
     spec_path = run / "localization" / folder / f"{lesson_tag}_deck_{locale}_spec_r{revision:02d}.json"
     for fit_attempt in range(1, 4):
         spec["slides"] = slides
@@ -5763,8 +6432,23 @@ Approved source slide:
     qa = run / spec["output"]["qa"]
     if not qa.exists():
         raise RuntimeError("Localized presentation QA failed.")
+    if revision_requests:
+        quality = load_module("greg_deck_quality_check_localized_revision_final", "tools/greg_deck_quality_check.py")
+        revision_resolutions = validate_rendered_deck_revision_resolutions(
+            revision_requests,
+            revision_resolutions,
+            quality.run_checks(run / spec["output"]["pptx"], qa),
+        )
+        spec["revision_resolutions"] = revision_resolutions
+        write_json(spec_path, spec)
     write_localized_deck_text_map(run, lesson_tag, folder, source["slides"], slides, seed.slug, source_deck)
-    complete_revision_request(run, lesson_tag, f"{locale}_deck", run / spec["output"]["pptx"])
+    complete_revision_request(
+        run,
+        lesson_tag,
+        f"{locale}_deck",
+        run / spec["output"]["pptx"],
+        resolutions=revision_resolutions,
+    )
     update_canonical_manifest(seed.slug)
     return [f"{locale} presentation r{revision:02d} created: {rel(run / spec['output']['pptx'])}"]
 

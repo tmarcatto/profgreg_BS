@@ -130,6 +130,40 @@ class GregServerStatusTests(unittest.TestCase):
         self.assertIn("/srv/profgreg/uploads", manifest["included_roots"])
         self.assertIn("/opt/profgreg/app/runs", manifest["included_roots"])
 
+    def test_scheduled_backup_retention_keeps_newest_seven_pairs(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT / "tmp") as tmp:
+            root = Path(tmp)
+            for index in range(9):
+                stem = f"profgreg-backup-202610{index + 1:02d}T000000Z-scheduled"
+                (root / f"{stem}.tar.gz").write_bytes(str(index).encode())
+                (root / f"{stem}.manifest.json").write_text("{}", encoding="utf-8")
+
+            removed = checker.prune_scheduled_backups(root, keep=7)
+
+            self.assertEqual(2, len(removed))
+            self.assertEqual(7, len(list(root.glob("*-scheduled.tar.gz"))))
+            self.assertEqual(7, len(list(root.glob("*-scheduled.manifest.json"))))
+
+    def test_worker_honors_needs_approval_completion_state(self) -> None:
+        (ROOT / "tmp" / "jobs").mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / "tmp" / "jobs") as tmp:
+            root = Path(tmp)
+            job = checker.create_job(job_root=root, request_type="backup")
+            with patch.object(
+                checker,
+                "execute_worker_job",
+                return_value={
+                    **job,
+                    "completion_state": "needs_approval",
+                    "operator_message": "Upload requested images in the web interface.",
+                    "artifacts": [],
+                },
+            ):
+                result = checker.process_one_worker_job(root, backup_root=ROOT / "tmp" / "worker-backups")
+
+            self.assertEqual("needs_approval", result["state"])
+            self.assertEqual("needs_approval", checker.list_jobs(root)[0]["state"])
+
     def test_create_and_transition_job(self) -> None:
         (ROOT / "tmp" / "jobs").mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=ROOT / "tmp" / "jobs") as tmp:
